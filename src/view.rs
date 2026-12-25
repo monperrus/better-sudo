@@ -5,7 +5,6 @@ pub enum Style {
     Normal,
     Dim,
     Title,
-    Phrase,
     Warn,
     /// A character that is not what it looks like: escapes, and the quotes around an argument.
     Escape,
@@ -61,7 +60,6 @@ pub fn wrap(prefix: &str, body: &[Cell], cols: usize) -> Vec<Row> {
 
 #[derive(Debug, Clone, Default)]
 pub struct Content {
-    pub phrase: Option<String>,
     pub argv: Vec<Vec<u8>>,
     pub user: String,
     pub cwd: Vec<u8>,
@@ -77,7 +75,7 @@ pub enum Review {
     Done { risk: String, effect: String, warnings: Vec<String> },
 }
 
-pub const HEADER_ROWS: usize = 3;
+pub const HEADER_ROWS: usize = 2;
 pub const REVIEW_ROWS: usize = 6;
 pub const FOOTER_ROWS: usize = 1;
 
@@ -113,10 +111,6 @@ pub fn screen(c: &Content, review: &Review, footer: &str, page: usize, cols: usi
     let mut out: Vec<Row> = vec![];
     let count = if total > 1 { format!("   page {}/{total}", page + 1) } else { String::new() };
     out.push(text(&format!("SUDO REQUEST{count}"), Style::Title));
-    out.push(match &c.phrase {
-        Some(p) => text(&format!("your phrase: {p}"), Style::Phrase),
-        None => text("NO PHRASE SET: this screen cannot be told from a fake", Style::Warn),
-    });
     out.push(vec![]);
     out.extend(body(c, cols).into_iter().skip(page * room).take(room));
     out.resize(HEADER_ROWS + room, vec![]);
@@ -150,7 +144,7 @@ mod tests {
         row.iter().map(|c| c.0 as char).collect()
     }
     fn content(argv: Vec<Vec<u8>>) -> Content {
-        Content { phrase: Some("p".into()), argv, user: "root".into(), cwd: b"/".to_vec(), ..Default::default() }
+        Content { argv, user: "root".into(), cwd: b"/".to_vec(), ..Default::default() }
     }
 
     #[test]
@@ -200,6 +194,6 @@ mod tests {
         let r = Review::Done { risk: "low".into(), effect: "x".repeat(5000), warnings: vec!["y".repeat(5000)] };
         let s = screen(&content(vec![]), &r, "footer", 0, 80, 25);
         assert_eq!((s.len(), plain(&s[24]).as_str()), (25, "footer"));
-        assert_eq!(plain(&s[HEADER_ROWS + 25 - 10]), "--- LLM advice: can be wrong ---");
+        assert_eq!(plain(&s[25 - REVIEW_ROWS - FOOTER_ROWS]), "--- LLM advice: can be wrong ---");
     }
 }

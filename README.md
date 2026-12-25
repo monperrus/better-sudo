@@ -3,8 +3,7 @@
 Before a YubiKey touch gives root, a full screen shows the exact command. No process of the user can draw on that
 screen, read it or dismiss it. For Ubuntu 26.04 with sudo-rs, a Wayland session and `pam_u2f`.
 
-- The screen shows every argument, the directory, the target user, rule-based warnings, and a phrase only root can
-  read. **No phrase, no touch**: a fake screen cannot show it.
+- The screen shows every argument, the directory, the target user, and rule-based warnings.
 - An LLM review appears when it is ready (about 2 s). It is advice: it never approves, refuses or delays.
 - Esc refuses. So do 60 s without a touch, and any failure of the screen.
 
@@ -18,12 +17,12 @@ root. Keep a root shell open (`sudo -i`) until the test works.
 
 ```bash
 cargo build --release
-sudo ./deploy/install.sh          # makes your phrase
-sudo true                         # in another terminal: remember the phrase on the screen
+sudo ./deploy/install.sh
+sudo true                         # in another terminal
 sudo ./deploy/check-install.sh    # silent if all is well
 ```
 
-`install.sh --new-phrase` makes another one. Undo with `deploy/uninstall.sh`, from `su -` if sudo does not work.
+Undo with `deploy/uninstall.sh`, from `su -` if sudo does not work.
 
 **Close the other doors.** `pkexec`, `run0` and `systemd-run` give root for a password, without the screen.
 `sudo ./deploy/install-polkit.sh` refuses them, with a hint that tells people and agents to use `sudo`. Other
@@ -41,6 +40,10 @@ as far as possible.
 `pam_exec` runs `better-sudo-confirm` in place of `pam_u2f`. It reads the request from sudo's `/proc` entry, switches to
 tty10, blocks console switching, takes the display as DRM master, resets planes and colour tables, draws, and only then
 runs `pam_u2f`. A guard process gives the session back if the first one dies.
+
+A program can still draw a look-alike in the desktop. For sudo that gains nothing: a real request always takes the
+display over, so the command you approve is the one on the real screen. But the touch of a look-alike could go to
+something else that is waiting for the key, such as ssh. Nothing on the screen tells the two apart.
 
 A text console is not enough: a user in group `video` can paint over it through `/dev/fb0` or the graphics card, read
 it, and switch it away. `tests/vm/run.sh attacks` shows all of that, then shows it failing here.

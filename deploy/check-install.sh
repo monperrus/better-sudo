@@ -12,8 +12,6 @@ done <<'L'
 750 /usr/local/libexec/better-sudo-confirm
 755 /usr/local/libexec
 644 /etc/pam.d/better-sudo-touch
-700 /etc/better-sudo
-600 /etc/better-sudo/phrase
 755 /usr/local/lib/better-sudo
 755 /usr/local/lib/better-sudo/completions
 L
@@ -25,7 +23,7 @@ if [ -e /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
         cmp -s "$here/use-sudo-shim.sh" "/usr/local/bin/$name" || say "/usr/local/bin/$name: differs"
     done
 fi
-[ -s /etc/better-sudo/phrase ] || say "no phrase"
+[ ! -e /etc/better-sudo ] || say "/etc/better-sudo: left over, run install.sh"
 if [ -n "${1:-}" ]; then
     for f in best-effort-completions.py anthropic-completions.py _quota.py; do
         cmp -s "$1/$f" "/usr/local/lib/better-sudo/completions/$f" || say "$f: the copy differs from $1"

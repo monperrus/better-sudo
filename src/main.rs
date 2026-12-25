@@ -16,7 +16,6 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio, exit};
 use std::time::{Duration, Instant};
 
-const PHRASE: &str = "/etc/better-sudo/phrase";
 /// A touch meant for something else, already on its way when the screen appears, must not count.
 const SETTLE: Duration = Duration::from_millis(800);
 /// labwc 0.9.3 crashes, and the session with it, when the console leaves again while it still sets its display up
@@ -116,7 +115,6 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
     let parsed = request::parse(&caller.argv);
     let facts = caller::facts(&caller, &parsed);
     let content = Content {
-        phrase: std::fs::read_to_string(PHRASE).ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
         argv: caller.argv.clone(),
         user: parsed.group.as_ref().map_or(parsed.user.clone(), |g| format!("{} (group {g})", parsed.user)),
         cwd: std::os::unix::ffi::OsStrExt::as_bytes(caller.cwd.as_os_str()).to_vec(),

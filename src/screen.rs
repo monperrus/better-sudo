@@ -214,7 +214,7 @@ fn colours(style: Style) -> (u32, u32) {
         Style::Normal => (0x00ff_ffff, BACKGROUND),
         Style::Dim => (0x0090_a0b8, BACKGROUND),
         Style::Title => (BACKGROUND, 0x00ff_ffff),
-        Style::Phrase | Style::Good => (0x0080_f080, BACKGROUND),
+        Style::Good => (0x0080_f080, BACKGROUND),
         Style::Warn => (0x00ff_c040, BACKGROUND),
         Style::Escape => (0x0000_0000, 0x0050_c8ff),
     }

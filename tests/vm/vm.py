@@ -169,9 +169,8 @@ class VM:
                  b"[ -e /run/touch ] && rm /run/touch && exit 0; sleep 0.1; done; exit 1\n", "/usr/local/bin/test-touch")
         self.put(b"auth required pam_exec.so quiet /usr/local/bin/test-touch\n", "/etc/pam.d/better-sudo-touch", "644")
         self.put(b"Defaults timestamp_timeout=0\n", "/etc/sudoers.d/touch-always", "440")
-        said = self.root("/root/b/deploy/install.sh /root/c").stdout.decode()
-        self.phrase = self.root("cat /etc/better-sudo/phrase").stdout.decode().strip()
-        check("a phrase was made, and not printed", re.fullmatch("[a-z]{6} [a-z]{6}", self.phrase) and self.phrase not in said)
+        self.root("mkdir -p /etc/better-sudo && echo old > /etc/better-sudo/phrase")  # from an earlier version
+        self.root("/root/b/deploy/install.sh /root/c")
         problems = self.root("/root/b/deploy/check-install.sh /root/c", check=False)
         check("check-install.sh is silent", (problems.returncode, problems.stdout) == (0, b""), problems)
 
@@ -223,7 +222,7 @@ def attacks(vm: VM) -> None:
     for name, ok in attack_screen(vm).items():
         check(f"better-sudo: attack fails: {name}", not ok)
     text = vm.wait_text(ARMED)
-    check("screen intact, with phrase and command", vm.phrase in text and re.search(r'\[1\]  "id"', text), text)
+    check("screen intact, with the command", "SUDO REQUEST" in text and re.search(r'\[1\]  "id"', text), text)
     pids = vm.root(f"pgrep -fx {HELPER}").stdout.decode().split()
     vm.alice(f"kill -9 {' '.join(pids)}")
     check("alice cannot kill the helper", vm.root(f"pgrep -fx {HELPER}").stdout.decode().split() == pids)
