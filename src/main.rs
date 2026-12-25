@@ -109,9 +109,11 @@ fn lock(file: &File, sudo: &OwnedFd, guard: RawFd) -> io::Result<()> {
 
 /// `Ok(true)` if the key was touched while this screen, and no other, was up.
 fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) -> io::Result<bool> {
+    let start = Instant::now();
     let sudo = pidfd(sudo_pid)?;
     let caller = caller::Caller::read(sudo_pid)?;
     lock(lock_file, &sudo, guard)?;
+    let waited = start.elapsed().as_millis();
     let parsed = request::parse(&caller.argv);
     let facts = caller::facts(&caller, &parsed);
     let content = Content {
@@ -143,6 +145,7 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
     let mut toucher: Option<KillOnDrop> = None;
     let mut touch_fd: Option<OwnedFd> = None;
     let mut redraw = true;
+    let mut reported = false;
     let mut arm_at = Instant::now() + SETTLE;
     let mut deadline = Instant::now() + TIMEOUT;
     loop {
@@ -154,6 +157,13 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
             };
             screen.draw(&view::screen(&content, &review, footer, page, cols, rows))?;
             redraw = false;
+            if !reported {
+                reported = true;
+                // For the log only: a driver that reports odd values must not lock everybody out of sudo.
+                let shown = start.elapsed().as_millis();
+                let state = screen.problems().map_or_else(|e| format!("cannot read it back: {e}"), |p| if p.is_empty() { "clean".into() } else { p.join("; ") });
+                log(&format!("screen up in {shown} ms, {waited} of them waiting for its turn, display {state}"));
+            }
         }
         if last_seen && toucher.is_none() && Instant::now() >= arm_at {
             if !console.is_ours() || !screen.is_master() {
@@ -301,8 +311,10 @@ fn main() {
             };
             let mut vt = [0; 2];
             if vt_read.read_exact(&mut vt).is_ok() {
-                vt::restore(u16::from_le_bytes(vt));
+                let vt = u16::from_le_bytes(vt);
+                vt::restore(vt);
                 let _ = lock_file.set_modified(std::time::SystemTime::now());
+                log(if vt::active().is_ok_and(|now| now == vt) { "session back" } else { "session NOT back" });
             }
             drop(alive_write);
             let ok = done == worker && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;

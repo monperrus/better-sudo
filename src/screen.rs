@@ -1,4 +1,5 @@
 //! Draws on the panel as DRM master. While this process is master no other can change what the panel shows.
+use better_sudo::verify;
 use better_sudo::view::{Row, Style};
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::{AtomicCommitFlags, ClipRect, Device as ControlDevice, Mode, atomic::AtomicModeReq, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane};
@@ -25,6 +26,8 @@ impl ControlDevice for Card {}
 struct Output {
     buffer: DumbBuffer,
     fb: framebuffer::Handle,
+    plane: plane::Handle,
+    crtc: crtc::Handle,
     size: (usize, usize),
 }
 
@@ -62,6 +65,9 @@ fn raw<H: drm::control::ResourceHandle>(h: H) -> u64 {
     let r: drm::control::RawResourceHandle = h.into();
     u32::from(r).into()
 }
+
+/// Tables that recolour a whole output.
+const COLOUR_TABLES: &[&str] = &["GAMMA_LUT", "DEGAMMA_LUT", "CTM"];
 
 impl Screen {
     /// Becomes DRM master and takes over every connected output.
@@ -122,7 +128,7 @@ impl Screen {
         }
         for c in res.crtcs() {
             let p = props(&card, *c)?;
-            for name in ["ACTIVE", "MODE_ID", "GAMMA_LUT", "DEGAMMA_LUT", "CTM", "VRR_ENABLED", "SCALING_FILTER"] {
+            for name in ["ACTIVE", "MODE_ID", "VRR_ENABLED", "SCALING_FILTER"].iter().chain(COLOUR_TABLES) {
                 set(&mut req, *c, &p, name, 0);
             }
         }
@@ -162,7 +168,7 @@ impl Screen {
             set(&mut req, *h, p, "alpha", 0xffff);
             set(&mut req, *h, p, "COLOR_PIPELINE", 0);
             set(&mut req, *h, p, "SCALING_FILTER", 0);
-            outputs.push(Output { buffer, fb, size });
+            outputs.push(Output { buffer, fb, plane: *h, crtc, size });
         }
         card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)?;
         Ok(Screen { card, outputs })
@@ -172,6 +178,37 @@ impl Screen {
         use drm::Device;
         // Succeeds without effect for the current master, fails with EBUSY if somebody else is.
         self.card.acquire_master_lock().is_ok()
+    }
+
+    /// Asks the driver what is on the display now. Empty: our picture and nothing else.
+    pub fn problems(&self) -> io::Result<Vec<String>> {
+        let get = |p: &Props, name: &str| p.get(name).map_or(0, |x| x.1);
+        let ours: Vec<verify::Ours> = self.outputs.iter().map(|o| verify::Ours {
+            plane: raw(o.plane) as u32,
+            crtc: raw(o.crtc),
+            fb: raw(o.fb),
+            size: (o.size.0 as u64, o.size.1 as u64),
+        }).collect();
+        let mut planes = vec![];
+        for h in self.card.plane_handles()? {
+            let p = props(&self.card, h)?;
+            planes.push(verify::Plane {
+                id: raw(h) as u32,
+                fb: get(&p, "FB_ID"),
+                crtc: get(&p, "CRTC_ID"),
+                place: ["CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H"].map(|n| get(&p, n)),
+            });
+        }
+        let mut crtcs = vec![];
+        for h in self.card.resource_handles()?.crtcs() {
+            let p = props(&self.card, *h)?;
+            crtcs.push(verify::Crtc {
+                id: raw(*h),
+                active: get(&p, "ACTIVE") == 1,
+                tables: COLOUR_TABLES.iter().filter(|n| get(&p, n) != 0).map(|n| n.to_string()).collect(),
+            });
+        }
+        Ok(verify::problems(&ours, &planes, &crtcs))
     }
 
     /// Text columns and rows that fit on every output.

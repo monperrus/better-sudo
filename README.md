@@ -49,6 +49,10 @@ something else that is waiting for the key, such as ssh. Nothing on the screen t
 A text console is not enough: a user in group `video` can paint over it through `/dev/fb0` or the graphics card, read
 it, and switch it away. `tests/vm/run.sh attacks` shows all of that, then shows it failing here.
 
+After drawing, the helper reads back from the driver what is on the display and logs it with the delay, and the return
+of the session: `journalctl -o cat | grep '^better-sudo:'` should show `display clean` and `session back` for each sudo.
+It only logs: a driver that reports odd values must not lock you out.
+
 labwc 0.9.3 crashes if the console leaves twice in quick succession, so requests are at least 2 s apart.
 
 ## Tests

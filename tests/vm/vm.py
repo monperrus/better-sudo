@@ -51,7 +51,7 @@ class VM:
              "-serial", f"file:{self.dir}/serial", "-qmp", f"unix:{self.dir}/qmp,server,nowait"])
 
     def wait_up(self) -> None:
-        end = time.time() + 90
+        end = time.time() + 300  # a busy host
         while True:
             try:
                 state = self.root("systemctl is-active session; cat /sys/class/tty/tty0/active", check=False).stdout
@@ -354,6 +354,13 @@ def screens(vm: VM) -> None:
         vm.touch()
         sudo.communicate(timeout=20)
     print(f"     (Enter to screen, median of 5, ssh and screenshot included: {sorted(times)[2]:.2f} s)")
+    time.sleep(1)
+    log = vm.root("journalctl -b -o cat --no-pager | grep '^better-sudo: ' || true").stdout.decode()
+    ups = re.findall(r"screen up in (\d+) ms, (\d+) of them waiting for its turn, display (.*)", log)
+    check("every screen logged as clean", len(ups) == 10 and all(u[2] == "clean" for u in ups), log)
+    check("every session logged as back", log.count("session back") == 10 and "NOT back" not in log, log)
+    own = sorted(int(u[0]) - int(u[1]) for u in ups)
+    print(f"     (request to screen without waiting, median of {len(own)}: {own[len(own) // 2]} ms)")
     vm.root("/root/b/deploy/uninstall.sh")
     left = vm.root("ls /etc/better-sudo /usr/local/lib/better-sudo; grep -r better-sudo-confirm /etc/pam.d", check=False)
     check("uninstall leaves nothing", left.stdout == b"" and b"common-auth" in vm.root("cat /etc/pam.d/sudo").stdout, left)
