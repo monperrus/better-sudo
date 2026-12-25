@@ -1,0 +1,35 @@
+#!/bin/bash
+# sudo ./deploy/check-install.sh [COMPLETIONS_DIR]: silent if installed as intended, else one line per problem.
+bad=0
+say() { echo "$*"; bad=1; }
+line='auth required pam_exec.so seteuid quiet /usr/local/libexec/better-sudo-confirm'
+for f in sudo sudo-i; do
+    [ "$(grep -E '^(auth|@include common-auth)' "/etc/pam.d/$f")" = "$line" ] || say "/etc/pam.d/$f: other auth lines"
+done
+while read -r mode path; do
+    [ "$(stat -c '%u:%g %a' "$path" 2>&1)" = "0:0 $mode" ] || say "$path: not root's with mode $mode"
+done <<'L'
+750 /usr/local/libexec/better-sudo-confirm
+755 /usr/local/libexec
+644 /etc/pam.d/better-sudo-touch
+700 /etc/better-sudo
+600 /etc/better-sudo/phrase
+755 /usr/local/lib/better-sudo
+755 /usr/local/lib/better-sudo/completions
+L
+if [ -e /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
+    here=$(dirname "$0")
+    cmp -s "$here/00-better-sudo.rules" /etc/polkit-1/rules.d/00-better-sudo.rules || say "00-better-sudo.rules: differs"
+    [ "$(grep -E '^(auth|@include .*-(auth|touch))' /etc/pam.d/polkit-1)" = '@include better-sudo-touch' ] || say "/etc/pam.d/polkit-1: other auth lines"
+    for name in pkexec run0 systemd-run; do
+        cmp -s "$here/use-sudo-shim.sh" "/usr/local/bin/$name" || say "/usr/local/bin/$name: differs"
+    done
+fi
+[ -s /etc/better-sudo/phrase ] || say "no phrase"
+if [ -n "${1:-}" ]; then
+    for f in best-effort-completions.py anthropic-completions.py _quota.py; do
+        cmp -s "$1/$f" "/usr/local/lib/better-sudo/completions/$f" || say "$f: the copy differs from $1"
+        [ "$(stat -c '%u:%g %a' "/usr/local/lib/better-sudo/completions/$f")" = '0:0 755' ] || say "$f: not root's"
+    done
+fi
+exit $bad

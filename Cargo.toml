@@ -1,0 +1,22 @@
+[package]
+name = "better-sudo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Trusted screen for sudo: shows the exact command before a YubiKey touch"
+
+[[bin]]
+name = "better-sudo-confirm"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+drm = "0.14"
+libc = "0.2"
+serde_json = "1"
+
+[profile.release]
+panic = "unwind"
+strip = true

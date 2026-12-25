@@ -1,0 +1,33 @@
+// Root through polkit would skip the trusted sudo screen: these actions run a command, or a unit file, of the
+// caller's choice as root. They are refused without a dialog; sudo is the way.
+
+// pkexec programs that need no authentication, for the desktop. Everything else that pkexec starts is refused.
+var HELPERS = [
+    "com.ubuntu.update-notifier.pkexec.package-system-locked",
+    "org.gnome.mutter.backlight-helper",
+    "org.xfce.session.xfsm-shutdown-helper",
+];
+
+polkit.addRule(function(action, subject) {
+    if (subject.user == "root") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    // Only pkexec passes "program", also for actions with a name of their own (synaptic, thunar ...).
+    if (action.id == "org.freedesktop.policykit.exec" || action.lookup("program")) {
+        return HELPERS.indexOf(action.id) >= 0 ? polkit.Result.NOT_HANDLED : polkit.Result.NO;
+    }
+    // run0 and systemd-run. Starting and stopping installed units still asks, as before.
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        /transient/.test(action.lookup("polkit.message") || "transient")) {
+        return polkit.Result.NO;
+    }
+    if (action.id == "org.freedesktop.systemd1.manage-unit-files") {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
+
+// The other administrator actions ask for root, that is for the key (see /etc/pam.d/polkit-1).
+polkit.addAdminRule(function(action, subject) {
+    return ["unix-user:root"];
+});
