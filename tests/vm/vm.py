@@ -172,7 +172,9 @@ class VM:
         self.root("mkdir -p /etc/better-sudo && echo old > /etc/better-sudo/phrase")  # from an earlier version
         self.root("/root/b/deploy/install.sh /root/c")
         problems = self.root("/root/b/deploy/check-install.sh /root/c", check=False)
-        check("check-install.sh is silent", (problems.returncode, problems.stdout) == (0, b""), problems)
+        said = problems.stdout.decode().splitlines()
+        check("check-install.sh only reports that polkit is open", problems.returncode == 1 and len(said) == 1
+              and said[0].startswith("polkit: "), problems)
 
 
 failed = 0

@@ -22,6 +22,8 @@ if [ -e /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
     for name in pkexec run0 systemd-run; do
         cmp -s "$here/use-sudo-shim.sh" "/usr/local/bin/$name" || say "/usr/local/bin/$name: differs"
     done
+else
+    say "polkit: install-polkit.sh has not been run, pkexec and run0 give root without the screen"
 fi
 [ ! -e /etc/better-sudo ] || say "/etc/better-sudo: left over, run install.sh"
 if [ -n "${1:-}" ]; then

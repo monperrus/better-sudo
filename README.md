@@ -19,6 +19,7 @@ root. Keep a root shell open (`sudo -i`) until the test works.
 cargo build --release
 sudo ./deploy/install.sh
 sudo true                         # in another terminal
+sudo ./deploy/install-polkit.sh   # closes pkexec, run0 and systemd-run, see below
 sudo ./deploy/check-install.sh    # silent if all is well
 ```
 

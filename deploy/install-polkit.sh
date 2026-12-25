@@ -3,6 +3,7 @@
 # Closes the routes to root through polkit (pkexec, run0, systemd-run, unit files): sudo and its screen are the way.
 # Other administrator dialogs take a touch of the key instead of a password. Run install.sh first. Undo: uninstall.sh.
 set -euo pipefail
+trap 'echo "install-polkit.sh: failed at line $LINENO, the installation is not complete" >&2' ERR
 [ $# = 0 ] && [ "$(id -u)" = 0 ] || { sed -n 2,4p "$0" >&2; exit 2; }
 cd "$(dirname "$0")"
 [ -f /etc/pam.d/better-sudo-touch ] || { echo "run install.sh first" >&2; exit 1; }
