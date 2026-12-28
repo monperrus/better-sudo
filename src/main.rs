@@ -7,7 +7,7 @@ mod touch;
 mod vt;
 
 use hardware_sudo::view::{self, Content, Review};
-use hardware_sudo::{advice, request};
+use hardware_sudo::{advice, record, request};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -112,14 +112,20 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
     let start = Instant::now();
     let sudo = pidfd(sudo_pid)?;
     let caller = caller::Caller::read(sudo_pid)?;
-    lock(lock_file, &sudo, guard)?;
-    let waited = start.elapsed().as_millis();
     let parsed = request::parse(&caller.argv);
+    // Before anything can refuse it, or make it wait.
+    let cwd = std::os::unix::ffi::OsStrExt::as_bytes(caller.cwd.as_os_str());
+    for line in record::lines(sudo_pid, caller.uid, &parsed.user, cwd, &caller.argv, &caller.parents) {
+        log(&line);
+    }
+    let asked = start.elapsed();
+    lock(lock_file, &sudo, guard)?;
+    let waited = (start.elapsed() - asked).as_millis();
     let facts = caller::facts(&caller, &parsed);
     let content = Content {
         argv: caller.argv.clone(),
         user: parsed.group.as_ref().map_or(parsed.user.clone(), |g| format!("{} (group {g})", parsed.user)),
-        cwd: std::os::unix::ffi::OsStrExt::as_bytes(caller.cwd.as_os_str()).to_vec(),
+        cwd: cwd.to_vec(),
         program: match (&facts.program, parsed.action) {
             (Some((p, _)), _) => p.display().to_string(),
             (None, request::Action::Run) => "not found".into(),
@@ -293,9 +299,12 @@ fn main() {
                 }
             }
             match result {
-                Ok(true) => exit(0),
-                Ok(false) => log("refused"),
-                Err(e) => log(&format!("refused: {e}")),
+                Ok(true) => {
+                    log(&format!("approved (request {sudo_pid})"));
+                    exit(0)
+                }
+                Ok(false) => log(&format!("refused (request {sudo_pid})")),
+                Err(e) => log(&format!("refused: {e} (request {sudo_pid})")),
             }
             exit(1)
         }
@@ -319,7 +328,7 @@ fn main() {
             drop(alive_write);
             let ok = done == worker && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
             if libc::WIFSIGNALED(status) {
-                log("refused: the screen process was killed");
+                log(&format!("refused: the screen process was killed (request {sudo_pid})"));
             }
             exit(i32::from(!ok))
         }

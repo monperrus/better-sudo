@@ -87,6 +87,11 @@ After drawing, the helper reads back from the driver what is on the display and 
 of the session: `journalctl -o cat | grep '^better-sudo:'` should show `display clean` and `session back` for each sudo.
 It only logs: a driver that reports odd values must not lock you out.
 
+Every request is logged before the screen appears, also those you refuse: the exact argv, the directory, the target user,
+and up to 16 parent processes with their pid, program and command line. The verdict follows, with the same number:
+`journalctl -o cat | grep '^better-sudo:.*request'`. So a secret in the arguments of a refused command is in the journal
+too, as sudo already does for the ones it runs.
+
 labwc 0.9.3 crashes if the console leaves twice in quick succession, so requests are at least 2 s apart.
 
 ## Tests

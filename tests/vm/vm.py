@@ -279,6 +279,26 @@ def refusals(vm: VM) -> None:
     outcome(vm, sudo, "Esc before arming", False)
     log = vm.root(f"journalctl -b -o cat --no-pager --since=@{mark} | grep -c 'refused with the keyboard'", check=False).stdout
     check("Esc: asked once, no retry", log.strip() == b"1", log)
+    # The refused command and who asked are in the log, and a newline in an argument cannot forge a verdict.
+    mark = vm.root("date +%s; sleep 1").stdout.decode().strip()
+    sudo = begin(vm, "sh -c 'sudo -n id \"$1\" " + "B" * 2000 + "; true' marker 'x\nbetter-sudo: approved'", "page 1/")
+    during = vm.root(f"journalctl -b -o cat --no-pager --since=@{mark}").stdout.decode()
+    vm.key("esc")
+    sudo.communicate(timeout=20)
+    log = vm.root(f"journalctl -b -o cat --no-pager --since=@{mark}").stdout.decode()
+    ids = set(re.findall(r"^better-sudo: request (\d+)", log, re.M))
+    argv = "".join(re.findall(r"^better-sudo: request \d+ \(\d+/\d+\): (.*uid=.*|(?!parent=).*)$", during, re.M))
+    check("refused request logged whole, before the verdict",
+          len(ids) == 1 and '"-n", "id", "x\\nbetter-sudo: approved", "' + "B" * 2000 + '"]' in argv
+          and 'cwd="/home/alice"' in argv and "refused" not in during, during)
+    check("refused request: parents logged", re.search(r'request \d+.*: parent=\d+ exe="/usr/bin/\w+" cmdline=\["sh", "-c", "sudo -n id', log), log)
+    check("refused request: verdict has its number",
+          f"better-sudo: refused: refused with the keyboard (request {''.join(ids)})" in log and "\nbetter-sudo: approved" not in log, log)
+    sudo = begin(vm)
+    vm.touch()
+    outcome(vm, sudo, "touch, logged", True)
+    log = vm.root(f"journalctl -b -o cat --no-pager --since=@{mark}").stdout.decode()
+    check("approval logged", len(re.findall(r"^better-sudo: approved \(request \d+\)$", log, re.M)) == 1, log)
     sudo = begin(vm)
     vm.key("esc")
     outcome(vm, sudo, "Esc after arming", False)

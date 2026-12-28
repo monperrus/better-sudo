@@ -1,4 +1,5 @@
 //! Reads the request from the kernel: who called, and what the caller's rights allow on the files involved.
+use hardware_sudo::record::Parent;
 use hardware_sudo::request::{Facts, Parsed, program_candidates};
 use std::ffi::{CString, OsStr};
 use std::fs;
@@ -16,11 +17,18 @@ pub struct Caller {
     pub argv: Vec<Vec<u8>>,
     pub cwd: PathBuf,
     pub chain: String,
+    pub parents: Vec<Parent>,
 }
 
 fn status(pid: i32, key: &str) -> Option<String> {
     let s = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     s.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string())
+}
+
+fn arguments(pid: i32) -> io::Result<Vec<Vec<u8>>> {
+    let mut argv: Vec<Vec<u8>> = fs::read(format!("/proc/{pid}/cmdline"))?.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+    argv.pop(); // every argument ends with a NUL
+    Ok(argv)
 }
 
 impl Caller {
@@ -29,19 +37,23 @@ impl Caller {
         if !SUDO.iter().any(|s| exe == Path::new(s)) {
             return Err(io::Error::other(format!("called by {}, not by sudo", exe.display())));
         }
-        let mut argv: Vec<Vec<u8>> = fs::read(format!("/proc/{sudo}/cmdline"))?.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
-        argv.pop(); // every argument ends with a NUL
+        let argv = arguments(sudo)?;
         if argv.is_empty() {
             return Err(io::Error::other("no arguments"));
         }
         let uid = status(sudo, "Uid:").and_then(|v| v.split_whitespace().next()?.parse().ok()).ok_or_else(|| io::Error::other("no uid"))?;
-        let mut chain = vec![];
+        let (mut chain, mut parents) = (vec![], vec![]);
         let mut pid = sudo;
-        while let Some(parent) = status(pid, "PPid:").and_then(|v| v.parse::<i32>().ok()).filter(|p| *p > 1 && chain.len() < 6) {
-            chain.push(status(parent, "Name:").unwrap_or_default());
+        while let Some(parent) = status(pid, "PPid:").and_then(|v| v.parse::<i32>().ok()).filter(|p| *p > 1 && parents.len() < 16) {
+            // The screen has room for the nearest ones; the log gets them all.
+            if chain.len() < 6 {
+                chain.push(status(parent, "Name:").unwrap_or_default());
+            }
+            let exe = fs::read_link(format!("/proc/{parent}/exe")).map(|p| p.into_os_string().into_vec()).unwrap_or_default();
+            parents.push(Parent { pid: parent, exe, cmdline: arguments(parent).unwrap_or_default() });
             pid = parent;
         }
-        Ok(Caller { uid, argv, cwd: fs::read_link(format!("/proc/{sudo}/cwd"))?, chain: chain.join(" < ") })
+        Ok(Caller { uid, argv, cwd: fs::read_link(format!("/proc/{sudo}/cwd"))?, chain: chain.join(" < "), parents })
     }
 }
 
