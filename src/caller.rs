@@ -1,5 +1,5 @@
 //! Reads the request from the kernel: who called, and what the caller's rights allow on the files involved.
-use better_sudo::request::{Facts, Parsed, program_candidates};
+use hardware_sudo::request::{Facts, Parsed, program_candidates};
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -93,7 +93,7 @@ fn changeable(path: &Path, uid: u32) -> bool {
 pub fn facts(caller: &Caller, parsed: &Parsed) -> Facts {
     let uid = caller.uid;
     let cwd = parsed.chdir.as_ref().map_or(caller.cwd.clone(), |d| caller.cwd.join(d));
-    let program = parsed.command.first().filter(|_| parsed.action == better_sudo::request::Action::Run).and_then(|c| {
+    let program = parsed.command.first().filter(|_| parsed.action == hardware_sudo::request::Action::Run).and_then(|c| {
         program_candidates(c, &cwd, SECURE_PATH).into_iter().find(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
     });
     let mut paths: Vec<PathBuf> = vec![program.clone().unwrap_or_default(), cwd.clone()];

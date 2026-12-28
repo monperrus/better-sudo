@@ -1,6 +1,6 @@
 //! Draws on the panel as DRM master. While this process is master no other can change what the panel shows.
-use better_sudo::verify;
-use better_sudo::view::{Row, Style};
+use hardware_sudo::verify;
+use hardware_sudo::view::{Row, Style};
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::{AtomicCommitFlags, ClipRect, Device as ControlDevice, Mode, atomic::AtomicModeReq, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane};
 use std::collections::HashMap;

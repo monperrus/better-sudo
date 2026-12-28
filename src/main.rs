@@ -6,8 +6,8 @@ mod screen;
 mod touch;
 mod vt;
 
-use better_sudo::view::{self, Content, Review};
-use better_sudo::{advice, request};
+use hardware_sudo::view::{self, Content, Review};
+use hardware_sudo::{advice, request};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

@@ -1,5 +1,5 @@
 //! Prints the LLM payload for a command (`advice sudo id`), or with `--parse` checks a reply on stdin.
-use better_sudo::{advice, request};
+use hardware_sudo::{advice, request};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

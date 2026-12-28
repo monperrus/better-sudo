@@ -1,7 +1,7 @@
 //! `--review UID`: gets the LLM's advice. Reads the payload on stdin, prints the checked reply as JSON, or nothing.
 //! The user's side gives the token only. The request itself runs as a throwaway system user on root-owned code.
-use better_sudo::advice;
-use better_sudo::view::Review;
+use hardware_sudo::advice;
+use hardware_sudo::view::Review;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
