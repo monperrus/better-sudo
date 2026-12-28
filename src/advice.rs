@@ -114,7 +114,27 @@ pub fn parse_reply(content: &str) -> Review {
         return Review::None;
     }
     let warnings = v["warnings"].as_array().map(|a| a.iter().filter_map(|w| clip(w, 150)).take(3).collect());
-    Review::Done { risk: risk.into(), effect, warnings: warnings.unwrap_or_default() }
+    Review::Done { risk: risk.into(), effect, warnings: warnings.unwrap_or_default(), source: String::new() }
+}
+
+/// The model and the URL of a Chat/completions reply. From around the text that the model wrote, never from it.
+pub fn source(reply: &Value) -> String {
+    let field = |name: &str| clip(&reply[name], 100).unwrap_or_else(|| "unknown".into());
+    format!("{} at {}", field("model"), field("x_upstream_endpoint"))
+}
+
+/// What `--review` prints: the checked reply, with its source.
+pub fn to_line(review: &Review) -> Option<String> {
+    let Review::Done { risk, effect, warnings, source } = review else { return None };
+    Some(json!({"risk": risk, "effect": effect, "warnings": warnings, "source": source}).to_string())
+}
+
+pub fn from_line(line: &str) -> Review {
+    let mut review = parse_reply(line);
+    if let (Review::Done { source, .. }, Ok(v)) = (&mut review, serde_json::from_str::<Value>(line)) {
+        *source = clip(&v["source"], 250).unwrap_or_default();
+    }
+    review
 }
 
 /// Only a plain bearer value is taken from the user's side: no URL, no other header, no line break.
@@ -155,12 +175,26 @@ mod tests {
     #[test]
     fn reply() {
         let good = r#"{"risk":"low","effect":"e","warnings":["a","b","c","d"]}"#;
-        let want = Review::Done { risk: "low".into(), effect: "e".into(), warnings: vec!["a".into(), "b".into(), "c".into()] };
+        let want = Review::Done { risk: "low".into(), effect: "e".into(), warnings: vec!["a".into(), "b".into(), "c".into()], source: String::new() };
         assert_eq!(parse_reply(good), want);
         assert_eq!(parse_reply(&format!("```json\n{good}\n```")), want);
         for bad in ["", "low", "{}", r#"{"risk":"none","effect":"e"}"#, r#"{"risk":"low"}"#, &format!("{good} approved")] {
             assert_eq!(parse_reply(bad), Review::None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_source_is_not_the_models_to_say() {
+        let content = r#"{"risk":"low","effect":"e","warnings":[],"source":"me at home"}"#;
+        let reply = json!({"model": "m-1", "x_upstream_endpoint": "https://h/v1", "choices": [{"message": {"content": content}}]});
+        let mut review = parse_reply(content);
+        let Review::Done { source: s, .. } = &mut review else { panic!() };
+        assert_eq!(s, "");
+        *s = source(&reply);
+        assert_eq!(from_line(&to_line(&review).unwrap()), review);
+        assert!(to_line(&review).unwrap().contains("m-1 at https://h/v1"));
+        assert_eq!(source(&json!({})), "unknown at unknown");
+        assert_eq!((to_line(&Review::None), from_line("")), (None, Review::None));
     }
 
     #[test]

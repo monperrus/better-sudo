@@ -48,10 +48,12 @@ fn token(uid: u32) -> Option<String> {
     advice::bearer(&String::from_utf8(out).ok()?)
 }
 
-/// Removes the sockets of reviews that were killed. Called with the lock held, when no review runs.
+/// Removes the sockets of reviews that were killed, and the TPM files of requests that ended early. Called with the lock
+/// held, when no review runs.
 pub fn clean() {
     for entry in fs::read_dir(RUN_DIR).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with("token-") {
+        let name = entry.file_name();
+        if ["token-", "proof-"].iter().any(|p| name.to_string_lossy().starts_with(p)) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -83,8 +85,10 @@ pub fn run(uid: u32) -> Option<()> {
     let out = output(cmd.arg("-p").arg(format!("LoadCredential=oauth:{socket}")).args(["/usr/bin/python3", COMPLETIONS, "--model", MODEL]), &payload);
     let _ = fs::remove_file(&socket);
     let v: serde_json::Value = serde_json::from_slice(&out?).ok()?;
-    if let Review::Done { risk, effect, warnings } = advice::parse_reply(v["choices"][0]["message"]["content"].as_str()?) {
-        println!("{}", serde_json::json!({"risk": risk, "effect": effect, "warnings": warnings}));
+    let mut review = advice::parse_reply(v["choices"][0]["message"]["content"].as_str()?);
+    if let Review::Done { source, .. } = &mut review {
+        *source = advice::source(&v);
     }
+    println!("{}", advice::to_line(&review)?);
     Some(())
 }

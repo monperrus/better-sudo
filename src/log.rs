@@ -11,8 +11,9 @@ better-sudo-log COMMAND: the signed log of approved sudo commands. Run as root.
   verify [--reference FILE]  silent and exit 0 if every record is there, unchanged, with its touch; else one line per
                              problem and exit 1. FILE: a copy of /var/lib/better-sudo/reference.json kept elsewhere
   show [-n N] [--json]       the last N records (default: all)
-  init                       starts the log, or adds newly enrolled keys to its reference (install.sh calls it)
-  end                        removes its key and counter from the TPM; the records stay (uninstall.sh calls it)
+  init                       starts the log, adds newly enrolled keys to its reference, or starts it anew if the TPM works now
+                             and did not before (install.sh calls it)
+  end                        removes its counter from the TPM, and its key; the records stay (uninstall.sh calls it)
 
 A record holds the exact command, the YubiKey's signature of it, and the TPM's certificate. The log is
 /var/lib/better-sudo/log.jsonl, one JSON object per line. Exit 2: wrong usage, or it could not run.";

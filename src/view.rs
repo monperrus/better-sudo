@@ -72,11 +72,12 @@ pub struct Content {
 pub enum Review {
     Pending,
     None,
-    Done { risk: String, effect: String, warnings: Vec<String> },
+    /// `source`: the model and the URL that answered.
+    Done { risk: String, effect: String, warnings: Vec<String>, source: String },
 }
 
 pub const HEADER_ROWS: usize = 2;
-pub const REVIEW_ROWS: usize = 6;
+pub const REVIEW_ROWS: usize = 7;
 pub const FOOTER_ROWS: usize = 1;
 
 pub fn body(c: &Content, cols: usize) -> Vec<Row> {
@@ -118,7 +119,8 @@ pub fn screen(c: &Content, review: &Review, footer: &str, page: usize, cols: usi
     match review {
         Review::Pending => box_rows.push(text("waiting for the review; you need not wait", Style::Dim)),
         Review::None => box_rows.push(text("no review", Style::Dim)),
-        Review::Done { risk, effect, warnings } => {
+        Review::Done { risk, effect, warnings, source } => {
+            box_rows.push(text(source, Style::Dim));
             let style = if risk == "low" { Style::Normal } else { Style::Warn };
             box_rows.extend(wrap(&format!("{:<8}", format!("{risk}:")), &text(effect, style), cols));
             for w in warnings {
@@ -191,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_long_review_stays_in_its_box() {
-        let r = Review::Done { risk: "low".into(), effect: "x".repeat(5000), warnings: vec!["y".repeat(5000)] };
+        let r = Review::Done { risk: "low".into(), effect: "x".repeat(5000), warnings: vec!["y".repeat(5000)], source: "z".repeat(5000) };
         let s = screen(&content(vec![]), &r, "footer", 0, 80, 25);
         assert_eq!((s.len(), plain(&s[24]).as_str()), (25, "footer"));
         assert_eq!(plain(&s[25 - REVIEW_ROWS - FOOTER_ROWS]), "--- LLM advice: can be wrong ---");

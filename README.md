@@ -39,7 +39,7 @@ graphics card, reads the screen and switches it away: all of that works against 
 
 - Every argument, the directory, the target user, and rule-based warnings. Hidden and non-ASCII characters are spelled
   out, and a long command asks for the touch only after its last page.
-- An LLM review, when it is ready (about 2 s). It is advice: it never approves, refuses or delays.
+- An LLM review, when it is ready (about 2 s), with the model and the URL that gave it. It is advice: it never approves, refuses or delays.
 - The screen appears for every sudo that needs a touch: with or without a terminal, and for `sudo -n`, which would
   otherwise be refused unseen. So a probe such as `sudo -n true` takes the display too.
 
@@ -79,10 +79,11 @@ as far as possible.
 1. reads the request from sudo's `/proc` entry, which the user cannot alter;
 2. switches to tty10 and blocks console switching;
 3. takes the display as DRM master, and resets the planes and colour tables that could cover or hide text;
-4. draws, and waits 0.8 s so that a touch meant for something else does not count;
+4. draws, and waits 0.8 s so that a touch meant for something else does not count. Meanwhile the TPM certifies the request
+   with its counter;
 5. checks that display and console are still its own, has the YubiKey sign the request (`fido2-assert`), and checks the
    signature, the display and the console after the touch;
-6. has the TPM certify the signed request with its counter, writes both to the log, and counts up. Only then sudo goes on.
+6. writes the request, the signature and the certificate to the log, and has the TPM count up. Only then sudo goes on.
 
 A guard process gives the session back if the first one dies.
 

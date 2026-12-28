@@ -111,9 +111,10 @@ pub fn challenge(request: &Value) -> Hash {
     sha256(&[b"hardware-sudo request v1\n", request.to_string().as_bytes()])
 }
 
-/// What the TPM certifies, with the counter: the request and its touch.
-pub fn sealed(request: &Value, touch: &Value) -> Hash {
-    sha256(&[b"hardware-sudo record v1\n", request.to_string().as_bytes(), b"\n", touch.to_string().as_bytes()])
+/// What the TPM certifies, with the counter: the same request. It can do so before the touch: a certificate of a request
+/// that was refused is of no use, since a record needs the touch for that very request too.
+pub fn sealed(request: &Value) -> Hash {
+    sha256(&[b"hardware-sudo record v1\n", request.to_string().as_bytes()])
 }
 
 pub fn line(request: &Value, touch: &Value, tpm: Option<&Value>) -> String {
@@ -184,7 +185,7 @@ pub fn problems(log: &str, first: Option<u64>, now: Option<u64>, v: &dyn Verifie
             bad("uncertified: the TPM did not answer");
         } else {
             let n = r["n"].as_u64();
-            if n.is_none() || v.counter(&sealed(r, &record["touch"]), &record["tpm"]) != n {
+            if n.is_none() || v.counter(&sealed(r), &record["tpm"]) != n {
                 bad("no valid TPM certificate");
             }
             if n != next {
@@ -230,7 +231,7 @@ mod tests {
         let asked = Asked { host: "h", time: 1, uid: 1001, user: "root", cwd: b"/\xff", argv: &argv, caller: "sh < foot" };
         let r = request(&asked, &tail, n, &[7; 32]);
         let touch = json!({"sig": hex(&challenge(&r))});
-        let tpm = n.map(|n| json!({"n": n, "sig": hex(&sealed(&r, &touch))}));
+        let tpm = n.map(|n| json!({"n": n, "sig": hex(&sealed(&r))}));
         log.push_str(&line(&r, &touch, tpm.as_ref()));
         log.push('\n');
     }

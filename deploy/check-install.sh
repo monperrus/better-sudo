@@ -15,11 +15,13 @@ done <<'L'
 700 /var/lib/better-sudo
 600 /var/lib/better-sudo/reference.json
 600 /var/lib/better-sudo/tpm-auth
+600 /var/lib/better-sudo/tpm-key.priv
 644 /etc/pam.d/better-sudo-touch
 755 /usr/local/lib/better-sudo
 755 /usr/local/lib/better-sudo/completions
 440 /etc/sudoers.d/better-sudo
 L
+[ "$(id -u)" = 0 ] && ! grep -q '"tpm":null' /var/lib/better-sudo/reference.json || say "the signed log works without the TPM: a cut end cannot be seen, run better-sudo-log init"
 here=$(dirname "$0")
 cmp -s "$here/sudoers" /etc/sudoers.d/better-sudo || say "/etc/sudoers.d/better-sudo: differs, sudo -n may be refused without the screen"
 if [ -e /etc/polkit-1/rules.d/00-better-sudo.rules ]; then

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +19,11 @@ const RUN: &str = "/run/better-sudo";
 const PAM: &str = "/etc/pam.d/better-sudo-touch";
 const TPM: &str = "/dev/tpmrm0";
 const INDEX: &str = "0x1500020";
-const KEY: &str = "0x81000020";
+/// The log's TPM key, encrypted by the TPM. Not kept in the TPM: its few slots for that can all be taken.
+const KEY_PUBLIC: &str = "/var/lib/better-sudo/tpm-key.pub";
+const KEY_PRIVATE: &str = "/var/lib/better-sudo/tpm-key.priv";
+/// The same key, loaded: good until the next boot, which also empties /run.
+const KEY: &str = "/run/better-sudo/tpm-key.ctx";
 
 fn fail<T>(why: impl Into<String>) -> io::Result<T> {
     Err(io::Error::other(why.into()))
@@ -156,8 +160,19 @@ fn auth() -> String {
 }
 
 fn counter() -> Option<u64> {
+    if !Path::new(AUTH).exists() {
+        return None; // set up without a TPM
+    }
     let v = tpm("nvread", &["-C", INDEX, "-P", &auth(), "-s", "8", INDEX])?;
     v.try_into().ok().map(u64::from_be_bytes)
+}
+
+/// The key's parent comes from a fixed seed: the TPM makes the same one each time.
+fn load_key() -> Option<()> {
+    let parent = Temp::new("parent", b"").ok()?;
+    tpm("createprimary", &["-Q", "-C", "o", "-G", "ecc256", "-c", parent.path()])?;
+    let _ = fs::remove_file(KEY);
+    tpm("load", &["-Q", "-C", parent.path(), "-u", KEY_PUBLIC, "-r", KEY_PRIVATE, "-c", KEY]).map(|_| ())
 }
 
 fn increment() -> bool {
@@ -165,11 +180,19 @@ fn increment() -> bool {
 }
 
 fn certify(about: &Hash) -> Option<Value> {
-    let (sig, attest) = (Temp::new("sig", b"").ok()?, Temp::new("attest", b"").ok()?);
-    tpm("nvcertify", &["-Q", "-C", KEY, "-P", &auth(), "-c", INDEX, "-p", &auth(), "-g", "sha256", "-f", "plain", "-o", sig.path(),
-        "--attestation", attest.path(), "-q", &signed::hex(about), "--size", "8", "--offset", "0", INDEX])?;
-    let read = |t: &Temp| fs::read(&t.0).ok().filter(|b| !b.is_empty()).map(|b| signed::base64(&b));
-    Some(json!({"sig": read(&sig)?, "attest": read(&attest)?}))
+    if !Path::new(AUTH).exists() {
+        return None;
+    }
+    let once = || {
+        let (sig, attest) = (Temp::new("sig", b"").ok()?, Temp::new("attest", b"").ok()?);
+        tpm("nvcertify", &["-Q", "-C", KEY, "-P", &auth(), "-c", INDEX, "-p", &auth(), "-g", "sha256", "-f", "plain", "-o", sig.path(),
+            "--attestation", attest.path(), "-q", &signed::hex(about), "--size", "8", "--offset", "0", INDEX])?;
+        let read = |t: &Temp| fs::read(&t.0).ok().filter(|b| !b.is_empty()).map(|b| signed::base64(&b));
+        Some(json!({"sig": read(&sig)?, "attest": read(&attest)?}))
+    };
+    let loaded = Path::new(KEY).exists();
+    // The first time after a boot, or if the TPM has forgotten the loaded key.
+    loaded.then(once).flatten().or_else(|| load_key().and_then(|()| once()))
 }
 
 /// Makes the key and the counter. Undoes its own part when it fails.
@@ -177,45 +200,54 @@ fn set_up_tpm() -> io::Result<Value> {
     if !Path::new(TPM).exists() {
         return fail(format!("no {TPM}"));
     }
-    // An empty file: tpm2-tools takes a secret of up to 32 characters.
-    let _ = fs::remove_file(AUTH);
+    // tpm2-tools takes a secret of up to 32 characters.
     let secret = signed::hex(&random()?[..16]);
+    for f in [AUTH, KEY_PUBLIC, KEY_PRIVATE, KEY] {
+        let _ = fs::remove_file(f);
+    }
     OpenOptions::new().create_new(true).write(true).mode(0o600).open(AUTH)?.write_all(secret.as_bytes())?;
-    let [parent, public, private, key, out] = ["parent", "public", "private", "context", "pem"].map(|n| Temp::new(n, b""));
-    let (parent, public, private, key, out) = (parent?, public?, private?, key?, out?);
-    let need = |what: &str, r: Option<Vec<u8>>| r.ok_or_else(|| io::Error::other(format!("tpm2_{what} failed")));
+    let parent = Temp::new("parent", b"")?;
+    let need = |what: &str, r: Option<Vec<u8>>| r.map(|_| ()).ok_or_else(|| io::Error::other(format!("tpm2_{what} failed")));
     // A child key, made with random numbers. A primary key comes from a fixed seed: any process that may talk to the TPM
     // could make the same one, with a secret of its own.
-    need("createprimary", tpm("createprimary", &["-Q", "-C", "o", "-G", "ecc256", "-c", parent.path()]))?;
-    need("create", tpm("create", &["-Q", "-C", parent.path(), "-G", "ecc256:ecdsa-sha256:null", "-p", &auth(), "-u", public.path(), "-r", private.path(),
-        "-a", "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign|noda"]))?;
-    need("load", tpm("load", &["-Q", "-C", parent.path(), "-u", public.path(), "-r", private.path(), "-c", key.path()]))?;
-    need("evictcontrol", tpm("evictcontrol", &["-Q", "-C", "o", "-c", key.path(), KEY]))?;
-    let undo_key = || tpm("evictcontrol", &["-Q", "-C", "o", "-c", KEY]);
-    let defined = tpm("nvdefine", &["-Q", INDEX, "-C", "o", "-s", "8", "-a", "nt=counter|authread|authwrite|no_da", "-p", &auth()]);
-    if defined.is_none() {
-        undo_key();
-        return fail(format!("tpm2_nvdefine {INDEX} failed"));
+    let made = need("createprimary", tpm("createprimary", &["-Q", "-C", "o", "-G", "ecc256", "-c", parent.path()]))
+        .and_then(|()| need("create", tpm("create", &["-Q", "-C", parent.path(), "-G", "ecc256:ecdsa-sha256:null", "-p", &auth(), "-u", KEY_PUBLIC, "-r", KEY_PRIVATE,
+            "-a", "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign|noda"])))
+        // tpm2_create sets its own umask: the group could read the file.
+        .and_then(|()| [KEY_PUBLIC, KEY_PRIVATE].iter().try_for_each(|f| fs::set_permissions(f, fs::Permissions::from_mode(0o600))))
+        .and_then(|()| load_key().ok_or_else(|| io::Error::other("tpm2_load failed")))
+        .and_then(|()| need("nvdefine", tpm("nvdefine", &["-Q", INDEX, "-C", "o", "-s", "8", "-a", "nt=counter|authread|authwrite|no_da", "-p", &auth()])));
+    if let Err(e) = made {
+        forget_key(); // not the index: it may be somebody else's
+        return Err(e);
     }
-    let made = || -> Option<Value> {
+    // Used once, all of it: what does not work here would only show in the first record.
+    let tried = || -> Option<Value> {
+        let out = Temp::new("pem", b"").ok()?;
         increment().then_some(())?; // a counter has no value before
         tpm("readpublic", &["-Q", "-c", KEY, "-f", "pem", "-o", out.path()])?;
         let public = String::from_utf8(tpm("nvreadpublic", &[INDEX])?).ok()?;
         let name = public.lines().find_map(|l| l.trim().strip_prefix("name: "))?.trim().to_string();
-        signed::unhex(&name)?;
-        Some(json!({"key": fs::read_to_string(&out.0).ok()?, "index": name, "first": counter()?}))
+        let (pem, first, fresh) = (fs::read_to_string(&out.0).ok()?, counter()?, random().ok()?);
+        let pinned = Pinned { origin: String::new(), keys: BTreeSet::new(), index: signed::unhex(&name)?, pem: Some(Temp::new("tpm-key", pem.as_bytes()).ok()?) };
+        (pinned.counter(&fresh, &certify(&fresh)?)? == first).then(|| json!({"key": pem, "index": name, "first": first}))
     };
-    let made = made();
-    if made.is_none() {
+    let tried = tried();
+    if tried.is_none() {
         forget_tpm();
     }
-    made.ok_or_else(|| io::Error::other("the TPM key and counter do not work"))
+    tried.ok_or_else(|| io::Error::other("the TPM key and counter do not work"))
+}
+
+fn forget_key() {
+    for f in [KEY, KEY_PUBLIC, KEY_PRIVATE, AUTH] {
+        let _ = fs::remove_file(f);
+    }
 }
 
 fn forget_tpm() {
-    tpm("evictcontrol", &["-Q", "-C", "o", "-c", KEY]);
     tpm("nvundefine", &["-Q", "-C", "o", INDEX]);
-    let _ = fs::remove_file(AUTH);
+    forget_key();
 }
 
 // ---- the log
@@ -265,11 +297,15 @@ pub fn request(asked: &Asked) -> io::Result<Value> {
     Ok(signed::request(&Asked { time: now(), ..*asked }, &tail, n, &random()?))
 }
 
+/// The TPM's certificate for a request. Up to 2 s on a slow TPM, so it is asked for while the person reads.
+pub fn certificate(request: &Value) -> Option<Value> {
+    request["n"].as_u64().and_then(|_| certify(&signed::sealed(request)))
+}
+
 /// Keeps the approved request, on disk before this returns. The error says what is missing; it is no reason to refuse:
 /// a full disk or a broken TPM must not lock everybody out. `verify` reports it.
-pub fn keep(request: &Value, touch: &Value) -> io::Result<()> {
-    let tpm = request["n"].as_u64().and_then(|_| certify(&signed::sealed(request, touch)));
-    let line = signed::line(request, touch, tpm.as_ref()) + "\n";
+pub fn keep(request: &Value, touch: &Value, tpm: Option<&Value>) -> io::Result<()> {
+    let line = signed::line(request, touch, tpm) + "\n";
     let written = open_log().and_then(|(mut f, _)| {
         let end = f.stream_position()?;
         f.write_all(line.as_bytes()).and_then(|()| f.sync_all()).inspect_err(|_| {
@@ -323,7 +359,8 @@ pub fn verify(reference: &Path) -> io::Result<Vec<String>> {
     Ok(signed::problems(&log, t["first"].as_u64(), now, &pinned))
 }
 
-/// Starts the log, or, if there is one, adds newly enrolled keys to its reference. Returns a warning, if any.
+/// Starts the log, or, if there is one, adds newly enrolled keys to its reference. A log that was set up without a TPM ends
+/// as soon as the TPM works, and a new one starts. Returns what the person should know, if anything.
 pub fn init() -> io::Result<Option<String>> {
     let e = enrolled().filter(|e| !e.keys.is_empty());
     let Some(e) = e else { return fail(format!("{PAM}: no origin=, or no plain es256 key for root in its authfile=")) };
@@ -336,13 +373,26 @@ pub fn init() -> io::Result<Option<String>> {
             return fail(format!("{REFERENCE} is for another origin: `better-sudo-log end` first"));
         }
         keys.extend(old["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)));
-        old["tpm"].clone()
+        if old["tpm"].is_null() {
+            match set_up_tpm() {
+                Ok(new) => {
+                    warning = retire()?.map(|k| format!("the TPM works now, so a new log starts; the old records are kept in {k}"));
+                    new
+                }
+                Err(e) => {
+                    warning = Some(uncertified(&e));
+                    Value::Null
+                }
+            }
+        } else {
+            old["tpm"].clone()
+        }
     } else {
         if Path::new(LOG).exists() {
             fs::rename(LOG, format!("{LOG}.{}", now()))?;
         }
         set_up_tpm().unwrap_or_else(|e| {
-            warning = Some(format!("{e}: records will be uncertified, and a cut end cannot be seen"));
+            warning = Some(uncertified(&e));
             Value::Null
         })
     };
@@ -355,11 +405,21 @@ pub fn init() -> io::Result<Option<String>> {
     Ok(warning)
 }
 
-/// Removes the key and the counter from the TPM. The records stay, under a new name, which is returned.
+fn uncertified(e: &io::Error) -> String {
+    format!("WARNING: {e}: records will be uncertified, and a cut end cannot be seen")
+}
+
+/// Removes the counter from the TPM, and the key. The records stay, under a new name, which is returned.
 pub fn end() -> io::Result<Option<String>> {
     if Path::new(AUTH).exists() {
         forget_tpm();
     }
+    let kept = retire()?;
+    let _ = fs::remove_dir(DIR); // only if empty
+    Ok(kept)
+}
+
+fn retire() -> io::Result<Option<String>> {
     let used = fs::metadata(LOG).is_ok_and(|m| m.len() > 0);
     let kept = format!("{DIR}/ended-{}", now());
     if used {
@@ -372,7 +432,6 @@ pub fn end() -> io::Result<Option<String>> {
             let _ = fs::remove_file(f);
         }
     }
-    let _ = fs::remove_dir(DIR); // only if empty
     Ok(used.then_some(kept))
 }
 

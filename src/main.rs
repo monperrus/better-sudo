@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio, exit};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// A touch meant for something else, already on its way when the screen appears, must not count.
@@ -78,18 +79,24 @@ fn start_review(c: &caller::Caller, parsed: &request::Parsed, facts: &request::F
     Some(child)
 }
 
-/// What the key signs and the log keeps, fixed now. Asks the TPM for its counter: some 50 ms.
-fn to_sign(c: &caller::Caller, parsed: &request::Parsed) -> io::Result<serde_json::Value> {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
-    proof::request(&signed::Asked {
-        host: host.trim(),
-        time: 0, // set there
-        uid: c.uid,
-        user: &parsed.user,
-        cwd: std::os::unix::ffi::OsStrExt::as_bytes(c.cwd.as_os_str()),
-        argv: &c.argv,
-        caller: &c.chain,
-    })
+type Proofs = (mpsc::Receiver<io::Result<serde_json::Value>>, mpsc::Receiver<Option<serde_json::Value>>);
+
+/// What the key signs and the log keeps, fixed now; then the TPM's certificate for it. A slow TPM takes seconds, so this
+/// goes on while the person reads. Nothing may fork without exec after this starts.
+fn prepare(c: &caller::Caller, parsed: &request::Parsed) -> Proofs {
+    let ((request_to, request), (certificate_to, certificate)) = (mpsc::channel(), mpsc::channel());
+    let (uid, user, cwd, argv, chain) = (c.uid, parsed.user.clone(), c.cwd.clone(), c.argv.clone(), c.chain.clone());
+    std::thread::spawn(move || {
+        let made = std::fs::read_to_string("/proc/sys/kernel/hostname").and_then(|host| {
+            let cwd = std::os::unix::ffi::OsStrExt::as_bytes(cwd.as_os_str());
+            // The time is set there.
+            proof::request(&signed::Asked { host: host.trim(), time: 0, uid, user: &user, cwd, argv: &argv, caller: &chain })
+        });
+        let request = made.as_ref().ok().cloned();
+        let _ = request_to.send(made);
+        let _ = certificate_to.send(request.and_then(|r| proof::certificate(&r)));
+    });
+    (request, certificate)
 }
 
 /// One request at a time; the others wait here, with nothing on the screen. The lock belongs to the open file, which
@@ -158,6 +165,7 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
     let (mut page, mut last_seen) = (0, pages == 1);
     let mut toucher: Option<KillOnDrop> = None;
     let mut signing = serde_json::Value::Null;
+    let (to_sign, certificate) = prepare(&caller, &parsed);
     let mut touch_fd: Option<OwnedFd> = None;
     let mut redraw = true;
     let mut reported = false;
@@ -184,7 +192,7 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
             if !console.is_ours() || !screen.is_master() {
                 return Err(io::Error::other("lost the screen before the touch"));
             }
-            signing = to_sign(&caller, &parsed)?;
+            signing = to_sign.recv().map_err(io::Error::other)??;
             let mut child = helper(&["--touch".into()], Stdio::piped(), Stdio::piped())?;
             let challenge = signed::hex(&signed::challenge(&signing));
             child.0.stdin.take().map_or(Ok(()), |mut i| writeln!(i, "{challenge}"))?;
@@ -240,7 +248,7 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
             });
             if let Some(touch) = touch.filter(|_| console.is_ours() && screen.is_master()) {
                 let n = &signing["seq"];
-                match proof::keep(&signing, &touch) {
+                match proof::keep(&signing, &touch, certificate.recv().ok().flatten().as_ref()) {
                     Ok(()) => log(&format!("record {n} signed and counted (request {sudo_pid})")),
                     Err(e) => log(&format!("record {n} is {e} (request {sudo_pid})")),
                 }
@@ -255,7 +263,7 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
             if let Some(o) = reviewer.as_mut().and_then(|r| r.0.stdout.take()) {
                 let _ = o.take(8192).read_to_string(&mut out);
             }
-            (reviewer, review, redraw) = (None, advice::parse_reply(&out), true);
+            (reviewer, review, redraw) = (None, advice::from_line(&out), true);
         }
     }
 }
