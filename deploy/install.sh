@@ -17,13 +17,17 @@ if [ ! -f /etc/pam.d/better-sudo-touch ]; then
     printf '# Used while the better-sudo screen is up.\n%s\n' "$touch_line" > /etc/pam.d/better-sudo-touch
     chmod 644 /etc/pam.d/better-sudo-touch
 fi
-install -d -m 755 "$lib" "$lib/completions" "$lib/backup" /usr/local/libexec
+install -d -m 755 "$lib" "$lib/completions" "$lib/backup" /usr/local/libexec /usr/local/sbin
+[ -x /usr/bin/fido2-assert ] && [ -x /usr/bin/tpm2_nvcertify ] && [ -x /usr/bin/openssl ] || apt-get install -y fido2-tools tpm2-tools openssl
 if [ -n "$src" ]; then
     python3 -I -c 'import httpx, h2' 2>/dev/null || apt-get install -y python3-httpx python3-h2
     install -m 755 "$src/best-effort-completions.py" "$src/anthropic-completions.py" "$src/_quota.py" "$lib/completions/"
     install -m 644 deploy/_inference_db.py "$lib/completions/"
 fi
 rm -rf /etc/better-sudo # an earlier version kept a phrase there
+install -m 755 target/release/better-sudo-log /usr/local/sbin/better-sudo-log
+# The signed log. It stops here if no enrolled key can sign, before sudo changes.
+/usr/local/sbin/better-sudo-log init
 install -m 750 target/release/better-sudo-confirm /usr/local/libexec/better-sudo-confirm
 
 for f in sudo sudo-i; do

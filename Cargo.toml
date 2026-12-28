@@ -9,6 +9,10 @@ description = "Trusted screen for sudo: shows the exact command before a YubiKey
 name = "better-sudo-confirm"
 path = "src/main.rs"
 
+[[bin]]
+name = "better-sudo-log"
+path = "src/log.rs"
+
 [lib]
 path = "src/lib.rs"
 
@@ -16,6 +20,7 @@ path = "src/lib.rs"
 drm = "0.14"
 libc = "0.2"
 serde_json = "1"
+sha2 = "0.10"
 
 [profile.release]
 panic = "unwind"

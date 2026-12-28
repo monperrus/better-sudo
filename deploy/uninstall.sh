@@ -12,5 +12,7 @@ if [ -f /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
     rm -f /usr/local/bin/pkexec /usr/local/bin/run0 /usr/local/bin/systemd-run
     systemctl daemon-reload
 fi
+# The records stay; it says where.
+[ ! -x /usr/local/sbin/better-sudo-log ] || /usr/local/sbin/better-sudo-log end
 rm -rf /usr/local/lib/better-sudo /etc/better-sudo
-rm -f /etc/pam.d/better-sudo-touch /usr/local/libexec/better-sudo-confirm
+rm -f /etc/pam.d/better-sudo-touch /usr/local/libexec/better-sudo-confirm /usr/local/sbin/better-sudo-log

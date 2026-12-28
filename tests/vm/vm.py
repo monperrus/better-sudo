@@ -34,6 +34,41 @@ def decode(cell: bytes) -> str:
     return "?"
 
 
+# Stands in for the YubiKey: a software key, enrolled for root. A touch is the file /run/touch; /run/bad-key fails;
+# /run/no-key unplugs it; /run/untouched signs without the touch flag; /run/other-key signs with a key not enrolled;
+# /run/replay answers with the signature of the request before. Checking (-V) stays with the real program.
+KEY = rb"""#!/usr/bin/python3 -I
+import base64, hashlib, os, subprocess, sys, time
+if "-G" not in sys.argv:
+    os.execv("/usr/bin/fido2-assert.real", sys.argv)
+has = lambda n: os.path.exists("/run/" + n)
+challenge, origin = sys.stdin.read().split("\n")[:2]
+parent = os.getppid()
+if "-p" in sys.argv:
+    for _ in range(900):
+        if os.getppid() != parent or has("bad-key"): sys.exit(1)
+        if has("touch"): os.remove("/run/touch"); break
+        time.sleep(0.1)
+    else: sys.exit(1)
+if has("replay"): print(open("/root/last").read()); sys.exit()
+flag = 0 if has("untouched") or "-p" not in sys.argv else 1
+data = hashlib.sha256(origin.encode()).digest() + bytes([flag, 0, 0, 0, 9])
+key = "/root/other.pem" if has("other-key") else "/root/key.pem"
+sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=data + base64.b64decode(challenge), capture_output=True, check=True).stdout
+out = "\n".join([challenge, origin, base64.b64encode(b"\x58\x25" + data).decode(), base64.b64encode(sig).decode()])
+if "-p" in sys.argv: open("/root/last", "w").write(out)
+print(out)
+"""
+SET_UP_KEY = r"""
+[ -e /usr/bin/fido2-assert.real ] || mv /usr/bin/fido2-assert /usr/bin/fido2-assert.real
+install -m 755 /root/fido2-assert /usr/bin/fido2-assert
+printf '#!/bin/sh\n[ -e /run/no-key ] || echo "/dev/hidraw9: vendor=0x1050, product=0x0407 (stub)"\n' > /usr/bin/fido2-token
+for k in key other; do openssl ecparam -name prime256v1 -genkey -noout -out /root/$k.pem; done
+pub=$(openssl ec -in /root/key.pem -pubout -outform DER 2> /dev/null | tail -c 64 | base64 -w0)
+printf 'alice:Zm9v,%s,es256,+presence\nroot:Zm9v,%s,es256,+presence\n' "$pub" "$pub" > /etc/u2f_mappings
+"""
+
+
 class VM:
     def __init__(self, directory: str) -> None:
         self.dir = Path(directory)
@@ -43,11 +78,18 @@ class VM:
         disk = self.dir / "disk.qcow2"
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b",
                         CACHE / "provisioned.qcow2", disk], check=True)
+        # A software TPM of its own, in the same place as a real one.
+        (self.dir / "tpm").mkdir()
+        self.swtpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={self.dir}/tpm",
+                                       "--ctrl", f"type=unixio,path={self.dir}/swtpm"])
+        while not (self.dir / "swtpm").exists():
+            time.sleep(0.05)
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "2048", "-display", "none",
              "-vga", "none", "-device", "virtio-gpu-pci", "-drive", f"file={disk},if=virtio,cache=unsafe",
              "-drive", f"file={CACHE}/seed.iso,if=virtio,format=raw,readonly=on",
              "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{self.port}-:22",
+             "-chardev", f"socket,id=tpm,path={self.dir}/swtpm", "-tpmdev", "emulator,id=tpm0,chardev=tpm", "-device", "tpm-tis,tpmdev=tpm0",
              "-serial", f"file:{self.dir}/serial", "-qmp", f"unix:{self.dir}/qmp,server,nowait"])
 
     def wait_up(self) -> None:
@@ -156,18 +198,21 @@ class VM:
 
     def install(self) -> None:
         self.root("mkdir -p /root/b/target/release /root/b/deploy /root/c")
-        self.put((ROOT / "target/release/better-sudo-confirm").read_bytes(), "/root/b/target/release/better-sudo-confirm")
+        for f in ("better-sudo-confirm", "better-sudo-log"):
+            self.put((ROOT / "target/release" / f).read_bytes(), f"/root/b/target/release/{f}")
         for f in ("install.sh", "uninstall.sh", "check-install.sh", "_inference_db.py", "sudoers",
                   "install-polkit.sh", "00-better-sudo.rules", "polkit-u2f.conf", "use-sudo-shim.sh"):
             self.put((ROOT / "deploy" / f).read_bytes(), f"/root/b/deploy/{f}")
         source = Path("/usr/local/lib/better-sudo/completions")  # the copy in use on this machine
         for f in ("best-effort-completions.py", "anthropic-completions.py", "_quota.py"):
             self.put((source / f).read_bytes(), f"/root/c/{f}")
-        # Stands in for the key: a touch is the file /run/touch, a failing key is /run/bad-key.
+        self.put(KEY, "/root/fido2-assert")
+        self.root(SET_UP_KEY)
+        # The same for polkit's dialogs, which go through PAM.
         self.put(b"#!/bin/sh\n# pam_exec gives it a session of its own: it must end by itself when the asker is gone.\n"
                  b"for i in $(seq 900); do kill -0 $PPID || exit 1; [ -e /run/bad-key ] && exit 1\n"
                  b"[ -e /run/touch ] && rm /run/touch && exit 0; sleep 0.1; done; exit 1\n", "/usr/local/bin/test-touch")
-        self.put(b"auth required pam_exec.so quiet /usr/local/bin/test-touch\n", "/etc/pam.d/better-sudo-touch", "644")
+        self.put(b"auth required pam_exec.so quiet /usr/local/bin/test-touch authfile=/etc/u2f_mappings origin=pam://vm\n", "/etc/pam.d/better-sudo-touch", "644")
         self.put(b"Defaults timestamp_timeout=0\n", "/etc/sudoers.d/touch-always", "440")
         self.root("mkdir -p /etc/better-sudo && echo old > /etc/better-sudo/phrase")  # from an earlier version
         self.root("/root/b/deploy/install.sh /root/c")
@@ -387,8 +432,12 @@ def screens(vm: VM) -> None:
     check("every session logged as back", log.count("session back") == 10 and "NOT back" not in log, log)
     own = sorted(int(u[0]) - int(u[1]) for u in ups)
     print(f"     (request to screen without waiting, median of {len(own)}: {own[len(own) // 2]} ms)")
-    vm.root("/root/b/deploy/uninstall.sh")
-    left = vm.root("ls /etc/better-sudo /usr/local/lib/better-sudo /etc/sudoers.d/better-sudo; grep -r better-sudo-confirm /etc/pam.d", check=False)
+    said = vm.root("/root/b/deploy/uninstall.sh").stderr.decode()
+    kept = re.search(r"records are kept in (\S+)", said)
+    check("uninstall keeps the records and says where", kept and vm.root(f"wc -l < {kept[1]}/log.jsonl").stdout.strip() == b"7", said)
+    check("uninstall frees the TPM", b"0x1500020" not in vm.root("tpm2_getcap handles-nv-index").stdout
+          and b"0x81000020" not in vm.root("tpm2_getcap handles-persistent").stdout)
+    left = vm.root("ls /usr/local/sbin/better-sudo-log /etc/better-sudo /usr/local/lib/better-sudo /etc/sudoers.d/better-sudo; grep -r better-sudo-confirm /etc/pam.d", check=False)
     check("uninstall leaves nothing", left.stdout == b"" and b"common-auth" in vm.root("cat /etc/pam.d/sudo").stdout, left)
 
 
@@ -448,6 +497,164 @@ def compositor(vm: VM) -> None:
     rounds("sudo screen, with screenshots", lambda: request(True), 8)
 
 
+RECORDS = "/var/lib/better-sudo/log.jsonl"
+FLAGS = "/run/touch /run/bad-key /run/no-key /run/untouched /run/other-key /run/replay"
+
+
+def approve(vm: VM, command: str = "sudo id", flag: str = "") -> bool:
+    """One sudo, touched. With a flag, the stand-in for the key misbehaves."""
+    vm.root(f"rm -f {FLAGS}" + (f"; touch /run/{flag}" if flag else ""))
+    p = vm.start(command)
+    if flag != "no-key":
+        vm.wait_text(ARMED)
+        vm.touch()
+    return b"uid=0" in p.communicate(timeout=20)[0]
+
+
+def verify(vm: VM) -> list[str]:
+    r = vm.root("better-sudo-log verify", check=False)
+    if r.returncode not in (0, 1) or (r.returncode == 0) != (r.stdout == b""):
+        raise AssertionError(r)
+    return r.stdout.decode().splitlines()
+
+
+def count(vm: VM) -> int:
+    return len(vm.root(f"cat {RECORDS}").stdout.splitlines())
+
+
+def log(vm: VM) -> None:
+    """The signed log: every approval is in it, and every change to it is found."""
+    vm.install()
+    path = RECORDS
+    check("empty log: verify is silent", verify(vm) == [], verify(vm))
+    check("approved", approve(vm) and approve(vm, "sudo id root"))
+    check("a command with odd bytes", approve(vm, "sudo sh -c 'id #\n\"$1' x $'\\xff'"))
+    vm.root("sleep 0.5")
+    check("three records", count(vm) == 3, count(vm))
+    check("good log: verify is silent", verify(vm) == [], verify(vm))
+    shown = vm.root("better-sudo-log show -n 1").stdout.decode()
+    check("show", '/home/alice' in shown and r"\xff" in shown and shown.count("\n") == 1, shown)
+    r = vm.alice(f"cat {path}; echo x >> {path}; cat /var/lib/better-sudo/tpm-auth; better-sudo-log verify")
+    check("alice can neither read nor write it", r.stdout == b"" and verify(vm) == [], r)
+
+    # Each change, on a copy that is put back.
+    vm.root(f"cp -a {path} /root/good")
+    lines = "import json,sys; p='" + path + "'; L=open(p).read().splitlines(True); "
+    write = "; open(p,'w').write(''.join(L))"
+    for name, change in [
+        ("edit", "L[1]=L[1].replace('root','toor')"), ("edit the last one", "L[2]=L[2].replace('/home/alice','/home/alicf')"),
+        ("delete the first", "del L[0]"), ("delete in the middle", "del L[1]"), ("reorder", "L[0],L[1]=L[1],L[0]"),
+        ("cut the end", "del L[2]"), ("cut half a line", "L[2]=L[2][:-40]"), ("delete all", "L=[]"), ("repeat the last", "L.append(L[2])"),
+        ("take the certificate off", "d=json.loads(L[2]); d['tpm']=None; L[2]=json.dumps(d,separators=(',',':'),sort_keys=True)+'\\n'"),
+        ("move a touch", "a,b=json.loads(L[1]),json.loads(L[2]); b['touch']=a['touch']; L[2]=json.dumps(b,separators=(',',':'),sort_keys=True)+'\\n'"),
+    ]:
+        vm.put((lines + change + write + "\n").encode(), "/root/change.py")
+        vm.root("python3 /root/change.py")
+        changed = vm.root(f"cmp -s {path} /root/good", check=False).returncode != 0
+        check(f"verify finds: {name}", changed and verify(vm) != [])
+        vm.root(f"cp -a /root/good {path}")
+    check("put back: verify is silent", verify(vm) == [], verify(vm))
+
+    # Root appends a record that the TPM certifies but nobody touched the key for: the helper's own code, a forged touch.
+    forged = r"""
+import base64, hashlib, json, os, subprocess
+D = "/var/lib/better-sudo/"
+L = open(D + "log.jsonl").read().splitlines()
+dump = lambda v: json.dumps(v, separators=(",", ":"), sort_keys=True)
+old = json.loads(L[-1])
+req = dict(old["request"], seq=len(L), prev=hashlib.sha256(L[-1].encode()).hexdigest(), n=old["request"]["n"] + 1, certified=old["request"]["n"])
+about = hashlib.sha256(b"hardware-sudo record v1\n" + dump(req).encode() + b"\n" + dump(old["touch"]).encode()).hexdigest()
+a, i = "file:" + D + "tpm-auth", "0x1500020"
+subprocess.run(["tpm2_nvcertify", "-Q", "-C", "0x81000020", "-P", a, "-c", i, "-p", a, "-g", "sha256", "-f", "plain", "-o", "/root/s",
+                "--attestation", "/root/a", "-q", about, "--size", "8", "--offset", "0", i], check=True)
+subprocess.run(["tpm2_nvincrement", "-Q", "-C", i, "-P", a, i], check=True)
+b = lambda f: base64.b64encode(open(f, "rb").read()).decode()
+open(D + "log.jsonl", "a").write(dump({"request": req, "touch": old["touch"], "tpm": {"sig": b("/root/s"), "attest": b("/root/a")}}) + "\n")
+"""
+    vm.put(forged.encode(), "/root/forge.py")
+    vm.root("python3 /root/forge.py")
+    said = verify(vm)
+    check("root's own record, certified but untouched: only the touch is missing", said == ["record 3: no valid touch for this command"], said)
+
+
+def signatures(vm: VM) -> None:
+    """What sudo accepts as a touch, and who may use the TPM key."""
+    vm.install()
+    check("approved", approve(vm))
+    check("no touch flag: refused", not approve(vm, flag="untouched"))
+    check("a key that is not enrolled: refused", not approve(vm, flag="other-key"))
+    check("the signature of an earlier request: refused", not approve(vm, flag="replay"))
+    start = time.time()
+    check("no key plugged in: refused", not approve(vm, flag="no-key") and time.time() - start < 10)
+    vm.root(f"rm -f {FLAGS}")
+    check("refusals leave no record", count(vm) == 1 and verify(vm) == [], verify(vm))
+    # Start over: also shows that a second install keeps the log, and `end` makes room for a new one.
+    vm.root("better-sudo-log end; better-sudo-log init")
+    check("a new log", verify(vm) == [], verify(vm))
+    check("approved again", approve(vm) and verify(vm) == [])
+    vm.root("/root/b/deploy/install.sh /root/c")
+    check("a second install keeps log and counter", count(vm) == 1 and verify(vm) == [], verify(vm))
+
+    # alice may talk to the TPM, as members of group tss can.
+    vm.root("usermod -aG tss alice; cp /var/lib/better-sudo/reference.json /root/reference.json")
+    tss = "sg tss -c '{}'"
+    seen = vm.alice(tss.format("tpm2_getcap handles-persistent"))
+    check("alice reaches the TPM", b"0x81000020" in seen.stdout, seen)
+    for name, command in [
+        ("increment", "tpm2_nvincrement -C 0x1500020 0x1500020"), ("increment as owner", "tpm2_nvincrement -C o 0x1500020"),
+        ("certify", "tpm2_nvcertify -C 0x81000020 -c 0x1500020 -g sha256 -o /tmp/s --attestation /tmp/a --size 8 --offset 0 0x1500020"),
+    ]:
+        r = vm.alice(tss.format(command))
+        check(f"alice cannot {name}", r.returncode != 0 and verify(vm) == [], r)
+
+
+def tpm(vm: VM) -> None:
+    """Crashes, a TPM that fails, a log that cannot be written, a TPM that was cleared."""
+    vm.install()
+    path = RECORDS
+    # A crash between the record and the increment: the same state is made by hand, then sudo goes on.
+    check("before the crash", approve(vm))
+    vm.root("cat > /root/slow <<'S'\n#!/bin/sh\npkill -9 -n -x better-sudo-con\nS\nchmod 755 /root/slow; mv /usr/bin/tpm2_nvincrement /root/inc; cp /root/slow /usr/bin/tpm2_nvincrement")
+    check("killed before the increment: refused", not approve(vm))
+    vm.root("rm /usr/bin/tpm2_nvincrement; mv /root/inc /usr/bin/tpm2_nvincrement; chvt 7; sleep 2")
+    check("the log is still good", verify(vm) == [], verify(vm))
+    check("and sudo goes on", approve(vm) and verify(vm) == [], verify(vm))
+    n = count(vm)
+    vm.root(f"printf '{{\"request\":' >> {path}")
+    check("a power cut in the middle of a record: cleaned up", approve(vm) and count(vm) == n + 1 and verify(vm) == [], verify(vm))
+
+    # No TPM: sudo works, and the log says so.
+    vm.root("mv /usr/bin/tpm2_nvread /root/nvread; mv /usr/bin/tpm2_nvcertify /root/nvcertify")
+    check("TPM fails: sudo still works", approve(vm))
+    journal = vm.root("journalctl -b -o cat --no-pager | grep '^hardware-sudo: record' | tail -1").stdout.decode()
+    check("TPM fails: the journal says so", "uncertified" in journal, journal)
+    vm.root("mv /root/nvread /usr/bin/tpm2_nvread; mv /root/nvcertify /usr/bin/tpm2_nvcertify")
+    check("TPM back: sudo works", approve(vm))
+    said = verify(vm)
+    check("verify names the uncertified record, and nothing else", len(said) == 1 and "uncertified" in said[0], said)
+    # A log that cannot be written.
+    vm.root(f"chattr +i {path}")
+    check("log not writable: sudo still works", approve(vm))
+    vm.root(f"chattr -i {path}")
+    approve(vm)
+    said = verify(vm)
+    check("verify finds the gap", any("records are missing" in s for s in said), said)
+
+    # Somebody who may clear or redefine: the counter only goes up, and a new key is another key.
+    vm.root("better-sudo-log end; better-sudo-log init")
+    check("clean start", approve(vm) and verify(vm) == [])
+    vm.root("cp -a /var/lib/better-sudo /root/before; tpm2_nvundefine -Q 0x1500020 -C o; "
+            "tpm2_nvdefine -Q 0x1500020 -C o -s 8 -a 'nt=counter|authread|authwrite|no_da' -p file:/var/lib/better-sudo/tpm-auth; "
+            "tpm2_nvincrement -Q -C 0x1500020 -P file:/var/lib/better-sudo/tpm-auth 0x1500020")
+    check("counter deleted and made again: found", verify(vm) != [])
+    vm.root("better-sudo-log end; better-sudo-log init")
+    r = vm.root("better-sudo-log verify --reference /root/before/reference.json", check=False)
+    check("another key and counter, against the old reference: found", r.returncode == 1, r)
+    vm.root("tpm2_clear -Q")
+    check("TPM cleared: found", verify(vm) != [])
+    check("TPM cleared: sudo still works", approve(vm))
+
+
 def stress(vm: VM) -> None:
     """Many requests in a row, ended by touch or Esc at varying moments: the session must come back every time."""
     vm.install()
@@ -496,7 +703,6 @@ def stress(vm: VM) -> None:
 
 def polkit(vm: VM) -> None:
     """Root through polkit is refused with a hint; other administrator actions take the touch, never a password."""
-    vm.root("command -v pkexec || apt-get install -y -q pkexec", check=False)
     vm.root("echo alice:secret | chpasswd")
     vm.install()
     admin = "timeout 15 script -qec 'hostnamectl set-hostname {}' /dev/null < /dev/null"
@@ -623,7 +829,7 @@ def review(vm: VM) -> None:
 
 
 GROUPS: dict[str, Callable[[VM], None]] = {
-    "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
+    "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
 }
 
 if __name__ == "__main__":
@@ -639,4 +845,6 @@ if __name__ == "__main__":
         finally:
             machine.qemu.kill()
             machine.qemu.wait()
+            machine.swtpm.kill()
+            machine.swtpm.wait()
     sys.exit(bool(failed))

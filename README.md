@@ -8,11 +8,12 @@ are approving. For Ubuntu 26.04 with sudo-rs, a Wayland session and `pam_u2f`.
 
 | Hardware | Guarantee | Enforced by |
 |---|---|---|
-| **YubiKey** | No touch, no root. Software cannot press the button, and there is no password to steal, guess or replay: each approval signs a fresh challenge with a secret that stays bound to the key. | the key itself, checked by `pam_u2f` as root |
+| **YubiKey** | No touch, no root. Software cannot press the button, and there is no password to steal, guess or replay: each approval is a signature of this very command, with a secret that stays bound to the key. | the key itself, checked as root |
+| **TPM** | No approval disappears from the [log](#the-log) unseen: each one is counted, and the counter never goes back. | the TPM, with a key and a counter that only root can use |
 | **Display** | While you decide, every display connected to the graphics card shows the request and nothing else. No process of the user can draw on it, read it or replace it. | the kernel: one owner of the display hardware at a time (DRM master), and it is root's helper |
 | **Console** | No process of the user can switch the screen away. | the kernel: console switching is locked |
 
-The two halves are tied together: the key is asked only while the helper owns both display and console, and an
+Touch and screen are tied together: the key is asked only while the helper owns both display and console, and an
 approval counts only if it still owns them after the touch. Everything else refuses: Esc, 60 s without a touch, a crash,
 a display held by another process. A hostile program can cause a refusal, never a false screen that gives root.
 
@@ -21,8 +22,8 @@ graphics card, reads the screen and switches it away: all of that works against 
 
 ### What it does not guarantee
 
-- **The key does not sign the command.** It proves a touch; the helper, sudo and the kernel tie that touch to the command
-  on the screen. An attacker who already has root or the kernel is out of scope.
+- **The key signs blindly.** It has no display. The helper and the kernel make sure that the command it signs is the one on the
+  screen; an attacker who already has root or the kernel could show one and have another signed.
 - **What the command does later.** `sudo bash`, or a script you can still edit, stays open-ended, and the screen says so.
 - **sudo's credential cache.** If sudo remembers an earlier approval, it asks for neither screen nor touch. Set
   `Defaults timestamp_timeout=0` in sudoers; `install.sh` does not do it.
@@ -79,7 +80,9 @@ as far as possible.
 2. switches to tty10 and blocks console switching;
 3. takes the display as DRM master, and resets the planes and colour tables that could cover or hide text;
 4. draws, and waits 0.8 s so that a touch meant for something else does not count;
-5. checks that display and console are still its own, runs `pam_u2f`, and checks again after the touch.
+5. checks that display and console are still its own, has the YubiKey sign the request (`fido2-assert`), and checks the
+   signature, the display and the console after the touch;
+6. has the TPM certify the signed request with its counter, writes both to the log, and counts up. Only then sudo goes on.
 
 A guard process gives the session back if the first one dies.
 
@@ -94,11 +97,28 @@ too, as sudo already does for the ones it runs.
 
 labwc 0.9.3 crashes if the console leaves twice in quick succession, so requests are at least 2 s apart.
 
+## The log
+
+`sudo better-sudo-log verify` is silent if every approved command is in the log, unchanged and with its touch.
+`better-sudo-log show` prints them. A record holds the exact command, directory, user and time, the YubiKey's signature of
+all that, the TPM's certificate, and the hash of the record before it.
+
+- Edited, reordered or removed records break the chain of signatures. Records cut from the end leave the TPM counter too high.
+  A record that nobody touched the key for has no valid signature, even if root wrote it.
+- `verify` compares with `/var/lib/better-sudo/reference.json`: the public keys and the first counter value. An attacker with
+  root can replace that file together with the log. Against this, keep a copy elsewhere: `verify --reference FILE`.
+- A broken TPM or a full disk does not lock you out: sudo works, the journal says what is missing, and `verify` reports it.
+- The arguments are kept as they are, so a secret given on a command line is in the log, which only root can read.
+- polkit's dialogs have no command to sign, and are not in the log.
+
+After you enroll another key, run `sudo better-sudo-log init`.
+
 ## Tests
 
 `cargo test --lib`, and in throwaway VMs (KVM, 2 GB each): `tests/vm/provision.sh` once, then
 `cargo build --release --bins --example attack` and `tests/vm/run.sh attacks refusals screens stress`, then
-`tests/vm/run.sh review timeout compositor polkit`. The `review` group and
+`tests/vm/run.sh review timeout compositor polkit` and
+`tests/vm/run.sh log signatures tpm`. They need `swtpm`, and use a software key in place of the YubiKey. The `review` group and
 the install step of the others use the completion scripts installed on this machine.
 
 ## Status

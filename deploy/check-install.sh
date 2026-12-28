@@ -11,6 +11,10 @@ while read -r mode path; do
 done <<'L'
 750 /usr/local/libexec/better-sudo-confirm
 755 /usr/local/libexec
+755 /usr/local/sbin/better-sudo-log
+700 /var/lib/better-sudo
+600 /var/lib/better-sudo/reference.json
+600 /var/lib/better-sudo/tpm-auth
 644 /etc/pam.d/better-sudo-touch
 755 /usr/local/lib/better-sudo
 755 /usr/local/lib/better-sudo/completions

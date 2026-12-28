@@ -1,4 +1,4 @@
-//! Called by pam_exec in place of pam_u2f: shows the sudo request on a screen of its own, then asks for the touch.
+//! Called by pam_exec in place of pam_u2f: shows the sudo request on a screen of its own, then has the YubiKey sign it.
 //! Exit 0 approves. Everything else, a crash included, refuses.
 mod caller;
 mod review;
@@ -7,11 +7,10 @@ mod touch;
 mod vt;
 
 use hardware_sudo::view::{self, Content, Review};
-use hardware_sudo::{advice, record, request};
-use std::fs::{File, OpenOptions, TryLockError};
+use hardware_sudo::{advice, proof, record, request, signed};
+use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio, exit};
 use std::time::{Duration, Instant};
@@ -79,9 +78,18 @@ fn start_review(c: &caller::Caller, parsed: &request::Parsed, facts: &request::F
     Some(child)
 }
 
-fn open_lock() -> io::Result<File> {
-    let _ = std::fs::DirBuilder::new().mode(0o700).create("/run/better-sudo");
-    OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open("/run/better-sudo/lock")
+/// What the key signs and the log keeps, fixed now. Asks the TPM for its counter: some 50 ms.
+fn to_sign(c: &caller::Caller, parsed: &request::Parsed) -> io::Result<serde_json::Value> {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
+    proof::request(&signed::Asked {
+        host: host.trim(),
+        time: 0, // set there
+        uid: c.uid,
+        user: &parsed.user,
+        cwd: std::os::unix::ffi::OsStrExt::as_bytes(c.cwd.as_os_str()),
+        argv: &c.argv,
+        caller: &c.chain,
+    })
 }
 
 /// One request at a time; the others wait here, with nothing on the screen. The lock belongs to the open file, which
@@ -149,6 +157,7 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
 
     let (mut page, mut last_seen) = (0, pages == 1);
     let mut toucher: Option<KillOnDrop> = None;
+    let mut signing = serde_json::Value::Null;
     let mut touch_fd: Option<OwnedFd> = None;
     let mut redraw = true;
     let mut reported = false;
@@ -175,7 +184,10 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
             if !console.is_ours() || !screen.is_master() {
                 return Err(io::Error::other("lost the screen before the touch"));
             }
-            let child = helper(&["--touch".into()], Stdio::null(), Stdio::null())?;
+            signing = to_sign(&caller, &parsed)?;
+            let mut child = helper(&["--touch".into()], Stdio::piped(), Stdio::piped())?;
+            let challenge = signed::hex(&signed::challenge(&signing));
+            child.0.stdin.take().map_or(Ok(()), |mut i| writeln!(i, "{challenge}"))?;
             touch_fd = Some(pidfd(child.0.id() as i32)?);
             toucher = Some(child);
             redraw = true;
@@ -220,8 +232,18 @@ fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) ->
             continue;
         }
         if ready[2] {
-            let ok = toucher.as_mut().is_some_and(|t| t.0.wait().is_ok_and(|s| s.success()));
-            if ok && console.is_ours() && screen.is_master() {
+            let touch = toucher.as_mut().and_then(|t| {
+                t.0.wait().ok().filter(|s| s.success())?;
+                let mut out = String::new();
+                t.0.stdout.take()?.take(8192).read_to_string(&mut out).ok()?;
+                serde_json::from_str(&out).ok()
+            });
+            if let Some(touch) = touch.filter(|_| console.is_ours() && screen.is_master()) {
+                let n = &signing["seq"];
+                match proof::keep(&signing, &touch) {
+                    Ok(()) => log(&format!("record {n} signed and counted (request {sudo_pid})")),
+                    Err(e) => log(&format!("record {n} is {e} (request {sudo_pid})")),
+                }
                 return Ok(true);
             }
             screen.draw(&view::screen(&content, &review, "REFUSED: no valid touch. Is the key plugged in?", page, cols, rows))?;
@@ -282,7 +304,7 @@ fn main() {
     let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
     let (Ok((mut vt_read, mut vt_write)), Ok((alive_read, alive_write))) = (pipe(), pipe()) else { exit(2) };
 
-    let Ok(lock_file) = open_lock() else { exit(2) };
+    let Ok(lock_file) = proof::lock_file() else { exit(2) };
 
     // Worker and guard: whichever survives a crash of the other gives the session back.
     // SAFETY: no threads yet.

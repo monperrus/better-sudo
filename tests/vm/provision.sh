@@ -19,7 +19,7 @@ users:
     ssh_authorized_keys: ["$(cat key.pub)"]
 disable_root: false
 package_update: true
-packages: [labwc, foot, grim, libpam-u2f, python3-httpx, python3-h2]
+packages: [labwc, foot, grim, libpam-u2f, python3-httpx, python3-h2, fido2-tools, tpm2-tools, pkexec]
 write_files:
   - path: /etc/systemd/system/session.service
     content: |
