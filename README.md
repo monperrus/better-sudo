@@ -57,7 +57,7 @@ sudo ./deploy/check-install.sh    # silent if all is well
 
 Undo with `deploy/uninstall.sh`, from `su -` if sudo does not work.
 
-The project was called better-sudo. The helper, the installed files and the log lines keep that name, so that existing
+The project was called better-sudo. The helper and the installed files keep that name, so that existing
 installations keep working.
 
 **Close the other doors.** `pkexec`, `run0` and `systemd-run` give root for a password, without the screen.
@@ -84,12 +84,12 @@ as far as possible.
 A guard process gives the session back if the first one dies.
 
 After drawing, the helper reads back from the driver what is on the display and logs it with the delay, and the return
-of the session: `journalctl -o cat | grep '^better-sudo:'` should show `display clean` and `session back` for each sudo.
+of the session: `journalctl -o cat | grep '^hardware-sudo:'` should show `display clean` and `session back` for each sudo.
 It only logs: a driver that reports odd values must not lock you out.
 
 Every request is logged before the screen appears, also those you refuse: the exact argv, the directory, the target user,
 and up to 16 parent processes with their pid, program and command line. The verdict follows, with the same number:
-`journalctl -o cat | grep '^better-sudo:.*request'`. So a secret in the arguments of a refused command is in the journal
+`journalctl -o cat | grep '^hardware-sudo:.*request'`. So a secret in the arguments of a refused command is in the journal
 too, as sudo already does for the ones it runs.
 
 labwc 0.9.3 crashes if the console leaves twice in quick succession, so requests are at least 2 s apart.

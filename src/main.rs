@@ -27,7 +27,7 @@ const REVIEW_TIMEOUT: Duration = Duration::from_secs(8);
 fn log(message: &str) {
     if let Ok(m) = std::ffi::CString::new(message.replace('\0', " ")) {
         // SAFETY: a constant format with one string argument.
-        unsafe { libc::syslog(libc::LOG_AUTHPRIV | libc::LOG_NOTICE, c"better-sudo: %s".as_ptr(), m.as_ptr()) };
+        unsafe { libc::syslog(libc::LOG_AUTHPRIV | libc::LOG_NOTICE, c"hardware-sudo: %s".as_ptr(), m.as_ptr()) };
     }
 }
 
