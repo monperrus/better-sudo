@@ -1,0 +1,2 @@
+# better-sudo: "sudo -n" also gets the trusted screen. Without this, sudo refuses it before PAM is asked.
+Defaults noninteractive_auth

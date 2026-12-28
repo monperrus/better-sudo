@@ -6,6 +6,8 @@ screen, read it or dismiss it. For Ubuntu 26.04 with sudo-rs, a Wayland session 
 - The screen shows every argument, the directory, the target user, and rule-based warnings.
 - An LLM review appears when it is ready (about 2 s). It is advice: it never approves, refuses or delays.
 - Esc refuses. So do 60 s without a touch, and any failure of the screen.
+- It appears for every sudo that needs a touch: with or without a terminal, and for `sudo -n`, which would otherwise be
+  refused unseen. So a probe such as `sudo -n true` takes the display too.
 
 It shows what you approve, not what that command does later: `sudo bash`, or a script you can still edit, stays
 open-ended, and the screen says so. `su` and `NOPASSWD` rules do not pass through it.
@@ -60,7 +62,7 @@ labwc 0.9.3 crashes if the console leaves twice in quick succession, so requests
 `cargo test --lib`, and in throwaway VMs (KVM, 2 GB each): `tests/vm/provision.sh` once, then
 `cargo build --release --bins --example attack` and `tests/vm/run.sh attacks refusals screens stress`, then
 `tests/vm/run.sh review timeout compositor polkit`. The `review` group and
-the install step of the others use the completion scripts.
+the install step of the others use the completion scripts installed on this machine.
 
 ## Status
 

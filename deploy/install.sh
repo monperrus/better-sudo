@@ -1,6 +1,6 @@
 #!/bin/bash
 # sudo ./deploy/install.sh [COMPLETIONS_DIR]
-# Installs the trusted sudo screen; the PAM files change last. Undo: deploy/uninstall.sh.
+# Installs the trusted sudo screen; the PAM files and the sudo rule change last. Undo: deploy/uninstall.sh.
 # Keep a root shell open until `sudo true` works in another terminal.
 # COMPLETIONS_DIR: scripts for the LLM review; without it there is no review.
 set -euo pipefail
@@ -34,3 +34,8 @@ for f in sudo sudo-i; do
     chmod 644 "/etc/pam.d/.$f.new"
     mv "/etc/pam.d/.$f.new" "/etc/pam.d/$f"
 done
+
+# A sudo rule that does not parse can lock everybody out. sudo skips names with a dot in this directory.
+install -m 440 deploy/sudoers /etc/sudoers.d/.better-sudo.new
+visudo -c -q -f /etc/sudoers.d/.better-sudo.new
+mv /etc/sudoers.d/.better-sudo.new /etc/sudoers.d/better-sudo

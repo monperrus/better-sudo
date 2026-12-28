@@ -14,9 +14,11 @@ done <<'L'
 644 /etc/pam.d/better-sudo-touch
 755 /usr/local/lib/better-sudo
 755 /usr/local/lib/better-sudo/completions
+440 /etc/sudoers.d/better-sudo
 L
+here=$(dirname "$0")
+cmp -s "$here/sudoers" /etc/sudoers.d/better-sudo || say "/etc/sudoers.d/better-sudo: differs, sudo -n may be refused without the screen"
 if [ -e /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
-    here=$(dirname "$0")
     cmp -s "$here/00-better-sudo.rules" /etc/polkit-1/rules.d/00-better-sudo.rules || say "00-better-sudo.rules: differs"
     [ "$(grep -E '^(auth|@include .*-(auth|touch))' /etc/pam.d/polkit-1)" = '@include better-sudo-touch' ] || say "/etc/pam.d/polkit-1: other auth lines"
     for name in pkexec run0 systemd-run; do

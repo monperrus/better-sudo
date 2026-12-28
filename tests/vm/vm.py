@@ -157,10 +157,10 @@ class VM:
     def install(self) -> None:
         self.root("mkdir -p /root/b/target/release /root/b/deploy /root/c")
         self.put((ROOT / "target/release/better-sudo-confirm").read_bytes(), "/root/b/target/release/better-sudo-confirm")
-        for f in ("install.sh", "uninstall.sh", "check-install.sh", "_inference_db.py",
+        for f in ("install.sh", "uninstall.sh", "check-install.sh", "_inference_db.py", "sudoers",
                   "install-polkit.sh", "00-better-sudo.rules", "polkit-u2f.conf", "use-sudo-shim.sh"):
             self.put((ROOT / "deploy" / f).read_bytes(), f"/root/b/deploy/{f}")
-        source = Path.home() / ".local/lib/agent-fleet/completions"
+        source = Path("/usr/local/lib/better-sudo/completions")  # the copy in use on this machine
         for f in ("best-effort-completions.py", "anthropic-completions.py", "_quota.py"):
             self.put((source / f).read_bytes(), f"/root/c/{f}")
         # Stands in for the key: a touch is the file /run/touch, a failing key is /run/bad-key.
@@ -285,6 +285,14 @@ def refusals(vm: VM) -> None:
     sudo = begin(vm)
     vm.root("touch /run/bad-key")
     outcome(vm, sudo, "key fails", False)
+    # Agents and scripts: no terminal, no input, and -n. Before the kills below: a killed worker leaves its touch process
+    # behind, which would take the next touch.
+    sudo = begin(vm, "setsid -w sudo -n id < /dev/null")
+    vm.touch()
+    outcome(vm, sudo, "sudo -n without a terminal, touch", True)
+    sudo = begin(vm, "setsid -w sudo -n id < /dev/null")
+    vm.key("esc")
+    outcome(vm, sudo, "sudo -n without a terminal, Esc", False)
     for name, pattern, target in [
         ("worker killed before arming", "read first", "tail -1"), ("worker killed while armed", ARMED, "tail -1"),
         ("guard killed", ARMED, "head -1"),
@@ -295,8 +303,6 @@ def refusals(vm: VM) -> None:
     sudo = begin(vm)
     vm.root("pkill -9 -x sudo")
     outcome(vm, sudo, "sudo killed", False)
-    r = vm.alice("sudo -n id")
-    check("sudo -n: refused without a screen", b"uid=0" not in r.stdout and vm.vt() == 7, r)
     vm.root(f"mv {HELPER} /root/x")
     outcome(vm, vm.start("sudo id"), "helper missing", False)
     vm.root(f"mv /root/x {HELPER}")
@@ -362,7 +368,7 @@ def screens(vm: VM) -> None:
     own = sorted(int(u[0]) - int(u[1]) for u in ups)
     print(f"     (request to screen without waiting, median of {len(own)}: {own[len(own) // 2]} ms)")
     vm.root("/root/b/deploy/uninstall.sh")
-    left = vm.root("ls /etc/better-sudo /usr/local/lib/better-sudo; grep -r better-sudo-confirm /etc/pam.d", check=False)
+    left = vm.root("ls /etc/better-sudo /usr/local/lib/better-sudo /etc/sudoers.d/better-sudo; grep -r better-sudo-confirm /etc/pam.d", check=False)
     check("uninstall leaves nothing", left.stdout == b"" and b"common-auth" in vm.root("cat /etc/pam.d/sudo").stdout, left)
 
 
