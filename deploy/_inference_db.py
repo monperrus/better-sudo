@@ -1,4 +1,4 @@
-"""Stands in for the user's `_inference_db.py` in the root-owned copy of the completion scripts.
+"""Stands in for `smorgasbot.inference._inference_db` in the root-owned copy of that package.
 
 The original asks a program in the user's home which server to call. Here the server is fixed; only the token is the
 user's, handed over by systemd (LoadCredential=oauth:...).

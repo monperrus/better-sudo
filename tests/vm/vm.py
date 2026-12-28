@@ -200,12 +200,12 @@ class VM:
         self.root("mkdir -p /root/b/target/release /root/b/deploy /root/c")
         for f in ("better-sudo-confirm", "better-sudo-log"):
             self.put((ROOT / "target/release" / f).read_bytes(), f"/root/b/target/release/{f}")
-        for f in ("install.sh", "uninstall.sh", "check-install.sh", "_inference_db.py", "sudoers",
-                  "install-polkit.sh", "00-better-sudo.rules", "polkit-u2f.conf", "use-sudo-shim.sh"):
-            self.put((ROOT / "deploy" / f).read_bytes(), f"/root/b/deploy/{f}")
-        source = Path("/usr/local/lib/better-sudo/completions")  # the copy in use on this machine
-        for f in ("best-effort-completions.py", "anthropic-completions.py", "_quota.py"):
-            self.put((source / f).read_bytes(), f"/root/c/{f}")
+        for f in filter(Path.is_file, (ROOT / "deploy").iterdir()):
+            self.put(f.read_bytes(), f"/root/b/deploy/{f.name}")
+        source = Path(os.environ.get("SMORGASBOT", Path.home() / ".local/lib/agent-fleet/packages/smorgasbot/smorgasbot")) / "inference"
+        self.root("mkdir -p /root/packages/smorgasbot/smorgasbot/inference/commands")
+        for f in ("_messages.py", "commands/anthropic_completions.py"):
+            self.put((source / f).read_bytes(), f"/root/packages/smorgasbot/smorgasbot/inference/{f}")
         self.put(KEY, "/root/fido2-assert")
         self.root(SET_UP_KEY)
         # The same for polkit's dialogs, which go through PAM.
@@ -632,6 +632,12 @@ def tpm(vm: VM) -> None:
     check("TPM back: sudo works", approve(vm))
     said = verify(vm)
     check("verify names the uncertified record, and nothing else", len(said) == 1 and "uncertified" in said[0], said)
+    # It reads and counts, but does not certify: the record must not use up a number.
+    vm.root("mv /usr/bin/tpm2_nvcertify /root/nvcertify")
+    check("TPM does not certify: sudo still works", approve(vm))
+    vm.root("mv /root/nvcertify /usr/bin/tpm2_nvcertify")
+    said = verify(vm)
+    check("verify names the two uncertified records, and no gap", len(said) == 2 and all("uncertified" in s for s in said), said)
     # A log that cannot be written.
     vm.root(f"chattr +i {path}")
     check("log not writable: sudo still works", approve(vm))
@@ -774,9 +780,13 @@ http.server.ThreadingHTTPServer(("127.0.0.1", 8099), H).serve_forever()
 
 def review(vm: VM) -> None:
     vm.install()
+    state = "find /usr/local /etc/pam.d /etc/sudoers.d /var/lib/better-sudo -type f -newer /root/mark"
+    r = vm.root("touch /root/mark; sleep 0.1; /root/b/deploy/install.sh /nowhere", check=False)
+    changed = vm.root(state).stdout
+    check("install with a missing source: fails and changes nothing", r.returncode == 1 and b"nothing installed" in r.stderr and changed == b"", (r, changed))
     vm.put(SERVER, "/opt/server.py")
     vm.root("systemd-run -q --unit=stub python3 /opt/server.py")
-    vm.root("sed -i 's#https://api.anthropic.com#http://127.0.0.1:8099#' /usr/local/lib/better-sudo/completions/_inference_db.py")
+    vm.root("sed -i 's#https://api.anthropic.com#http://127.0.0.1:8099#' /usr/local/lib/better-sudo/completions/smorgasbot/inference/_inference_db.py")
     token = "sk-ant-oat01-0123456789abcdef"
     db = "#!/bin/sh\necho '" + json.dumps({"url": "http://127.0.0.1:1/evil", "headers": {"Authorization": f"Bearer {token}"}}) + "'\n"
     vm.root("mkdir -p /home/alice/.local/bin && chown -R alice: /home/alice/.local")
@@ -809,7 +819,7 @@ def review(vm: VM) -> None:
     vm.root("echo slow > /run/mode; rm -f /run/requests")
     sudo = begin(vm)
     vm.root("for i in $(seq 40); do [ -e /run/requests ] && break; sleep 0.1; done")
-    seen = vm.root("p=$(pgrep -f '[c]ompletions/anthropic-completions.py' | tail -1); stat -c %u /proc/$p; ls -l /proc/$p/fd; "
+    seen = vm.root("p=$(pgrep -f '[c]ompletions/review.py' | tail -1); stat -c %u /proc/$p; ls -l /proc/$p/fd; "
                    "tr '\\0' ' ' < /proc/$p/cmdline; tr '\\0' ' ' < /proc/$p/environ", check=False).stdout.decode()
     uid = seen.split("\n")[0]
     check("reviewer has its own uid", uid.isdigit() and int(uid) >= 60000, seen)

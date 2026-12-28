@@ -67,9 +67,9 @@ administrator dialogs (network, printers, packages) then take a touch instead of
 the trusted screen. Some of those can still lead to root, such as installing a local package file or changing a user's
 groups: touch only for a dialog you caused yourself.
 
-**LLM review** is optional: `install.sh DIR` takes a directory with completion scripts (`best-effort-completions.py`,
-`anthropic-completions.py`, `_quota.py`; not published). It makes a root-owned copy whose server is fixed to
-`api.anthropic.com` and runs it as a throwaway user. The command goes to that server, with known secret formats removed
+**LLM review** is optional: `install.sh DIR` takes a directory with `../packages/smorgasbot`, a Python package that is
+not published. It makes a root-owned copy of the two modules it needs, with the server fixed to
+`api.anthropic.com`, and runs it as a throwaway user. The command goes to that server, with known secret formats removed
 as far as possible.
 
 ## How it works
@@ -119,7 +119,7 @@ After you enroll another key, run `sudo better-sudo-log init`.
 `cargo build --release --bins --example attack` and `tests/vm/run.sh attacks refusals screens stress`, then
 `tests/vm/run.sh review timeout compositor polkit` and
 `tests/vm/run.sh log signatures tpm`. They need `swtpm`, and use a software key in place of the YubiKey. The `review` group and
-the install step of the others use the completion scripts installed on this machine.
+the install step of the others use the smorgasbot package installed on this machine (`SMORGASBOT` names another copy).
 
 ## Status
 

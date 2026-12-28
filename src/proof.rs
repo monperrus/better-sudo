@@ -148,7 +148,7 @@ fn tpm(tool: &str, args: &[&str]) -> Option<Vec<u8>> {
     // Set by the caller of `main`'s clean environment only; the tools would otherwise look for a daemon on D-Bus.
     let mut all = vec![format!("TPM2TOOLS_TCTI=device:{TPM}"), format!("/usr/bin/tpm2_{tool}")];
     all.extend(args.iter().map(|a| a.to_string()));
-    run("/usr/bin/env", &all.iter().map(String::as_str).collect::<Vec<_>>(), "", Some(3))
+    run("/usr/bin/env", &all.iter().map(String::as_str).collect::<Vec<_>>(), "", Some(8)) // 50 ms, but seconds on a busy machine
 }
 
 fn auth() -> String {
@@ -276,8 +276,8 @@ pub fn keep(request: &Value, touch: &Value) -> io::Result<()> {
             let _ = f.set_len(end);
         })
     });
-    // Also when it was not written, so that the gap shows.
-    let counted = request["n"].is_null() || increment();
+    // An uncertified record leaves its number to the next one. One that was not written uses it up, so that the gap shows.
+    let counted = (tpm.is_none() && written.is_ok()) || increment();
     written.map_err(|e| io::Error::other(format!("not written: {e}")))?;
     if tpm.is_none() {
         return fail("uncertified: the TPM did not answer");

@@ -33,9 +33,12 @@ else
 fi
 [ ! -e /etc/better-sudo ] || say "/etc/better-sudo: left over, run install.sh"
 if [ -n "${1:-}" ]; then
-    for f in best-effort-completions.py anthropic-completions.py _quota.py; do
-        cmp -s "$1/$f" "/usr/local/lib/better-sudo/completions/$f" || say "$f: the copy differs from $1"
-        [ "$(stat -c '%u:%g %a' "/usr/local/lib/better-sudo/completions/$f")" = '0:0 755' ] || say "$f: not root's"
+    copy=/usr/local/lib/better-sudo/completions
+    for f in inference/_messages.py inference/commands/anthropic_completions.py; do
+        cmp -s "$1/../packages/smorgasbot/smorgasbot/$f" "$copy/smorgasbot/$f" || say "$f: the copy differs from the package beside $1"
     done
+    cmp -s "$here/_inference_db.py" "$copy/smorgasbot/inference/_inference_db.py" || say "_inference_db.py: differs, the server may not be the fixed one"
+    cmp -s "$here/review.py" "$copy/review.py" || say "review.py: differs"
+    [ -z "$(find "$copy" ! -user root -o -perm /022)" ] || say "$copy: not root's alone"
 fi
 exit $bad

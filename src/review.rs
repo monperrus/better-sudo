@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 
-pub const COMPLETIONS: &str = "/usr/local/lib/better-sudo/completions/best-effort-completions.py";
+pub const COMPLETIONS: &str = "/usr/local/lib/better-sudo/completions/review.py";
 const MODEL: &str = "claude-haiku-4.5";
 const RUN_DIR: &str = "/run/better-sudo";
 
