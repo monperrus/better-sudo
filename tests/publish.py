@@ -86,7 +86,7 @@ class World:
         for f in self.bin.iterdir():
             f.chmod(0o755)
         self.keys = {}
-        for i, name in enumerate(("state", "reference"), 1):
+        for i, name in enumerate(("state", "reference", "reference2"), 1):
             raw = bytes([i]) * 32
             blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + raw
             (tmp / f"{name}.pub").write_text(f"ssh-ed25519 {base64.b64encode(blob).decode()} {name}\n")
@@ -133,10 +133,10 @@ class World:
         self.now += DAY
         return new.pop()
 
-    def publish_reference(self) -> Path:
+    def publish_reference(self, key: str = "reference") -> Path:
         path = self.dir / f"reference-{hashlib.sha256(self.reference.read_bytes()).hexdigest()[:16]}.json"
         path.write_bytes(self.reference.read_bytes())
-        self.prove("reference", path)
+        self.prove(key, path)
         return path
 
     def check(self, *more: str, log: bool = True, cache: bool = True) -> list[str]:
@@ -238,6 +238,18 @@ def attacks(url: str) -> None:
     w.reference.write_text(old)
     w.state()
     check("back to an older reference", any("older reference" in g for g in w.check(log=False)), w.check(log=False))
+
+    w = world()
+    w.reference.write_text('{"keys":["new YubiKey"]}')
+    w.publish_reference("reference2")
+    w.record()
+    w.state()
+    both = ["--reference-key", str(w.tmp / "reference2.pub")]
+    says("the YubiKey was replaced, the checker knows both keys: silent", w.check(*both))
+    says("... knows the old one only", w.check(log=False), "does not prove", "not published")
+    w.enter("reference", b"not ours")
+    w.state()
+    says("... and an entry made with the lost one", w.check(*both), "reference key")
 
     w = world()
     w.check()

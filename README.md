@@ -169,15 +169,22 @@ sudo ./deploy/install-publish.sh example.org   # a domain of yours: the log allo
 It prints a TXT record to add to that domain's DNS, and the public key of the states. The record holds the hash of a third key, used
 for nothing else, so that it does not lead from the domain to the entries.
 
-Then the reference, with an Ed25519 key that an ssh agent offers. For a YubiKey that is its OpenPGP authentication key, through
-`gpg-agent` with `enable-ssh-support`; `reference-key.pub` is its line of `ssh-add -L`:
+Then the reference. Its key is an Ed25519 key in the YubiKey's OpenPGP authentication slot, made there once, so no copy exists
+([`oct`](https://codeberg.org/openpgp-card/openpgp-card-tools); it needs the admin PIN, `oct list` gives the card's name):
 
 ```bash
-sudo env SSH_AUTH_SOCK="$(gpgconf --list-dirs agent-ssh-socket)" better-sudo-publish reference /var/lib/better-sudo/reference.json \
-    --key reference-key.pub --token-key /var/lib/better-sudo/publish/token --domain example.org
+oct admin --card "$CARD" generate --no-dec --userid "hardware-sudo reference" --output reference.asc curve25519
+oct admin --card "$CARD" touch --key AUT --policy Fixed    # only a reset of the OpenPGP application turns the touch off
+oct admin --card "$CARD" touch --key SIG --policy Fixed    # this key comes with it and is not used
+./deploy/publish-reference.sh example.org reference-key.pub    # not as root: PIN, touch; writes the public key
 ```
 
 Do this again after `better-sudo-log init`, `end` or a new key: until then `check` reports the reference as not published.
+
+If the YubiKey is lost: make a key in the new one, publish the new reference with it, and give `check` both keys
+(`--reference-key new.pub --reference-key old.pub`). What the old key signed stays valid, and any new use of it is reported.
+
+The public keys are the link between you and the entries: give them to the host that checks, and do not publish them.
 
 ### Check it
 

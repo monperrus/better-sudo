@@ -150,19 +150,18 @@ class Entry:
         self.checksum = sha256(sha256(self.data)).hex()
 
 
-def entries(where: Path, kind: str, key: str, policy: str, problems: list[str]) -> list[Entry]:
+def entries(where: Path, kind: str, keys: list[str], policy: str, problems: list[str]) -> list[Entry]:
     good = []
     for proof in sorted(where.glob(f"{kind}-*.json.proof")):
         path = proof.with_suffix("")
         if not path.exists():
             problems.append(f"{proof.name}: no statement beside it")
             continue
-        r = subprocess.run([f"{BIN}/sigsum-verify", "-k", key, "-p", policy, str(proof)], input=path.read_bytes(),
-                           capture_output=True, check=False)
-        if r.returncode:
-            problems.append(f"{proof.name}: does not prove {path.name}")
-        else:
+        if any(subprocess.run([f"{BIN}/sigsum-verify", "-k", key, "-p", policy, str(proof)], input=path.read_bytes(),
+                              capture_output=True, check=False).returncode == 0 for key in keys):
             good.append(Entry(path, proof.read_text()))
+        else:
+            problems.append(f"{proof.name}: does not prove {path.name}")
     return sorted(good, key=lambda e: e.index)
 
 
@@ -203,8 +202,8 @@ def compare(states: list[Entry], references: list[Entry], args: argparse.Namespa
 def check(args: argparse.Namespace) -> int:
     problems: list[str] = []
     where = Path(args.dir)
-    keys = {key_hash(args.state_key): "state", key_hash(args.reference_key): "reference"}
-    states = entries(where, "state", args.state_key, args.policy, problems)
+    keys = {key_hash(args.state_key): "state"} | {key_hash(k): "reference" for k in args.reference_key}
+    states = entries(where, "state", [args.state_key], args.policy, problems)
     references = entries(where, "reference", args.reference_key, args.policy, problems)
     follow(states, references, problems)
     if args.log:
@@ -258,7 +257,7 @@ def main() -> int:
     p.set_defaults(run=reference)
     p = commands.add_parser("check", parents=[common], help="silent and exit 0 if all is well; else one line per problem and exit 1")
     p.add_argument("--state-key", required=True, help="the public key")
-    p.add_argument("--reference-key", required=True, help="the public key")
+    p.add_argument("--reference-key", required=True, action="append", help="the public key; again for each one used before it")
     p.add_argument("--log", help="also compare with this log (root)")
     p.add_argument("--reference", default=REFERENCE, help="the reference used with --log")
     p.add_argument("--max-age", type=float, default=7, help="days without a state before it is a problem (default: %(default)s)")
