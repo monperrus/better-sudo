@@ -1,5 +1,5 @@
 #!/bin/bash
-# tests/vm/run.sh attacks|refusals|screens|timeout|review|stress|compositor|polkit|log|signatures|tpm ...   Each group gets its own throwaway VM; groups run in parallel
+# tests/vm/run.sh attacks|refusals|screens|timeout|review|stress|compositor|polkit|log|signatures|tpm|publish ...   Each group gets its own throwaway VM; groups run in parallel
 # (2 GB of memory each).
 # Needs swtpm, provision.sh once and `cargo build --release --bins --example attack`. Exit 0 if every check passes.
 set -uo pipefail

@@ -33,6 +33,12 @@ if [ -e /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
 else
     say "polkit: install-polkit.sh has not been run, pkexec and run0 give root without the screen"
 fi
+if [ -e /etc/systemd/system/better-sudo-publish.timer ]; then
+    cmp -s "$here/better-sudo-publish" /usr/local/sbin/better-sudo-publish || say "better-sudo-publish: differs"
+    cmp -s "$here/sigsum-policy" /usr/local/lib/better-sudo/sigsum-policy || say "sigsum-policy: differs, another log or other witnesses may count"
+    [ -z "$(find /var/lib/better-sudo/publish ! -user root -o -perm /077 ! -name '*.pub')" ] || say "/var/lib/better-sudo/publish: not root's alone"
+    systemctl is-active --quiet better-sudo-publish.timer || say "better-sudo-publish.timer: not active, nothing is published"
+fi
 [ ! -e /etc/better-sudo ] || say "/etc/better-sudo: left over, run install.sh"
 if [ -n "${1:-}" ]; then
     copy=/usr/local/lib/better-sudo/completions

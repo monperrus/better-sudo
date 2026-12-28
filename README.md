@@ -107,19 +107,116 @@ all that, the TPM's certificate, and the hash of the record before it.
 - Edited, reordered or removed records break the chain of signatures. Records cut from the end leave the TPM counter too high.
   A record that nobody touched the key for has no valid signature, even if root wrote it.
 - `verify` compares with `/var/lib/better-sudo/reference.json`: the public keys and the first counter value. An attacker with
-  root can replace that file together with the log. Against this, keep a copy elsewhere: `verify --reference FILE`.
+  root can replace that file together with the log. Against this, [publish its hash](#published-evidence), or keep a copy
+  elsewhere: `verify --reference FILE`.
 - A broken TPM or a full disk does not lock you out: sudo works, the journal says what is missing, and `verify` reports it.
 - The arguments are kept as they are, so a secret given on a command line is in the log, which only root can read.
 - polkit's dialogs have no command to sign, and are not in the log.
 
-After you enroll another key, run `sudo better-sudo-log init`.
+After you enroll another key, run `sudo better-sudo-log init`, and publish the new reference if you publish.
+
+## Published evidence
+
+The signed log has one weak point: root on the same machine can replace the log, its reference and the TPM counter together, and
+start a clean history. `verify` then finds nothing wrong. So hashes of both go into a public log that nobody can rewrite, not even
+its operator. That does not prevent the swap; it leaves evidence that the attacker cannot take back.
+
+```
+ this laptop                                 the public                              another host
+ ───────────                                 ──────────                              ────────────
+ reference.json ──YubiKey signs, touch──►  ┌──────────────────┐
+                                           │  Sigsum log       │──every entry──►  better-sudo-publish check
+ newest record  ──daily, root's key─────►  │  only ever grows  │                    ▲
+        │                                  └────────▲─────────┘                    │
+        │                                 2 of 3 independent witnesses             │
+        │                                 sign that it only grew                   │
+        └──────────── the hashed files, each with its proof (rsync) ───────────────┘
+```
+
+### Why Sigsum
+
+[Sigsum](https://www.sigsum.org/) is a [transparency log](https://git.glasklar.is/sigsum/project/documentation/-/blob/main/log.md),
+like those that list every web certificate, reduced to the minimum: an entry is a hash, a signature and the hash of the signing key,
+128 bytes in all.
+
+- **It takes no content.** A log of sudo commands must not become public, and here it cannot.
+- **It does not ask to be trusted.** Witnesses run by other organizations (Glasklar, Mullvad and Tillitis) sign its state only if it
+  still contains everything they saw before. An entry counts here when 2 of the 3 have signed: [`deploy/sigsum-policy`](deploy/sigsum-policy).
+- **The proof travels with the file.** `X.json.proof` is a small text file, like a detached signature. It is checked offline, so the
+  copy can lie anywhere: a forged one does not verify.
+- **There is no server to run.** The log is [seasalp](https://git.glasklar.is/glasklar/services/sigsum-logs/-/blob/main/instances/seasalp.md).
+
+### What is published
+
+| Entry | When | Signed with | What its hash is of |
+|---|---|---|---|
+| reference | when `reference.json` changes | an Ed25519 key in the YubiKey, with a touch | the public keys and the first counter value, against which the log is checked |
+| state | daily at noon | a file that only root can read | number and hash of the newest record, hash of the reference, time |
+
+Two keys, because an entry does not say what it is about. Root can sign a false state, and that shows; it cannot sign a new reference
+without your touch.
+
+The public sees: two key hashes, and a new entry each day. No command, no host or user name, no count of commands. It can infer on
+which days the laptop was off, since that day's entry comes late. When sudo is used does not show: the hour is fixed, and quiet days
+have an entry too. The log's operator also sees your domain and IP address.
+
+### Set it up
+
+```bash
+sudo ./deploy/install-publish.sh example.org   # a domain of yours: the log allows 288 entries a day for each
+```
+
+It prints a TXT record to add to that domain's DNS, and the public key of the states. The record holds the hash of a third key, used
+for nothing else, so that it does not lead from the domain to the entries.
+
+Then the reference, with an Ed25519 key that an ssh agent offers. For a YubiKey that is its OpenPGP authentication key, through
+`gpg-agent` with `enable-ssh-support`; `reference-key.pub` is its line of `ssh-add -L`:
+
+```bash
+sudo env SSH_AUTH_SOCK="$(gpgconf --list-dirs agent-ssh-socket)" better-sudo-publish reference /var/lib/better-sudo/reference.json \
+    --key reference-key.pub --token-key /var/lib/better-sudo/publish/token --domain example.org
+```
+
+Do this again after `better-sudo-log init`, `end` or a new key: until then `check` reports the reference as not published.
+
+### Check it
+
+On another host, with `sigsum-go` 0.14 or later, a copy of `/var/lib/better-sudo-published`, and **your own** copies of the two public
+keys and the policy, taken when all was well:
+
+```bash
+better-sudo-publish check --dir published --state-key state.pub --reference-key reference-key.pub \
+    --policy sigsum-policy --cache cache.json
+```
+
+Silent if all is well. It checks each proof, reads the whole public log, makes sure that this is the log the witnesses saw, and reports:
+
+- an entry made with one of the keys for which it has no file: somebody else used the key, or a file was withheld;
+- a state that names an unpublished or an older reference, goes back to a lower number, or gives another hash for the same record;
+- no state for 7 days.
+
+That the published hashes match the records takes the log itself. On the laptop: the same command with `sudo` and
+`--log /var/lib/better-sudo/log.jsonl`. If you no longer trust the laptop, take the log and `reference.json` to another host, and add
+`--log log.jsonl --reference reference.json` there.
+
+One file by hand, without this project's code: `sigsum-verify -k reference-key.pub -p sigsum-policy X.json.proof < X.json`
+
+### What root on the laptop can still do
+
+- Stop publishing. The check reports it after 7 days.
+- Change records made since the last state: up to a day of them. The YubiKey's signatures and the TPM's counter still cover those.
+- Rebuild the log and go on publishing. The old entries contradict it: for the host that checks, as soon as the number of the newest
+  record falls or its reference changes, otherwise when you compare with `--log`.
+
+Turn it off with `sudo ./deploy/uninstall-publish.sh`. What is in the public log stays there forever.
 
 ## Tests
 
-`cargo test --lib`, and in throwaway VMs (KVM, 2 GB each): `tests/vm/provision.sh` once, then
+`cargo test --lib`, `tests/publish.py` (attacks on the published evidence, against a fake public log; `--network`: the real tools
+and Sigsum's public test log), and in throwaway VMs (KVM, 2 GB each): `tests/vm/provision.sh` once, then
 `cargo build --release --bins --example attack` and `tests/vm/run.sh attacks refusals screens stress`, then
 `tests/vm/run.sh review timeout compositor polkit` and
-`tests/vm/run.sh log signatures tpm`. They need `swtpm`, and use a software key in place of the YubiKey. The `review` group and
+`tests/vm/run.sh log signatures tpm publish`. They need `swtpm`, and use a software key in place of the YubiKey. The `review` group and
 the install step of the others use the smorgasbot package installed on this machine (`SMORGASBOT` names another copy).
 
 ## Status

@@ -128,11 +128,11 @@ class VM:
                 "-o", "IdentitiesOnly=yes", "-o", "ControlMaster=auto", "-o", f"ControlPath={self.dir}/{user}",
                 "-o", "ControlPersist=yes", f"{user}@127.0.0.1"]
 
-    def run(self, user: str, command: str, check: bool, data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    def run(self, user: str, command: str, check: bool, data: bytes | None = None, timeout: float = 30) -> subprocess.CompletedProcess[bytes]:
         # A background ssh master would keep a captured pipe open: output goes through files.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             kw = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
-            r = subprocess.run([*self.ssh(user), command], check=False, stdout=out, stderr=err, timeout=30, **kw)
+            r = subprocess.run([*self.ssh(user), command], check=False, stdout=out, stderr=err, timeout=timeout, **kw)
             out.seek(0)
             err.seek(0)
             result = subprocess.CompletedProcess(command, r.returncode, out.read(), err.read())
@@ -140,8 +140,8 @@ class VM:
             raise AssertionError(result)
         return result
 
-    def root(self, command: str, check: bool = True, data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-        return self.run("root", command, check, data)
+    def root(self, command: str, check: bool = True, data: bytes | None = None, timeout: float = 30) -> subprocess.CompletedProcess[bytes]:
+        return self.run("root", command, check, data, timeout)
 
     def alice(self, command: str) -> subprocess.CompletedProcess[bytes]:
         return self.run("alice", command, False)
@@ -796,6 +796,45 @@ http.server.ThreadingHTTPServer(("127.0.0.1", 8099), H).serve_forever()
 '''
 
 
+def publish(vm: VM) -> None:
+    vm.install()
+    r = vm.root("/root/b/deploy/install-publish.sh example.org", timeout=150)
+    check("install-publish.sh prints the DNS record and the key", b"_sigsum_v1" in r.stdout and b"ssh-ed25519" in r.stdout, r)
+    r = vm.root("/root/b/deploy/check-install.sh /root/c", check=False)
+    check("check-install.sh has nothing to say about it", len(r.stdout.splitlines()) == 1 and r.stdout.startswith(b"polkit: "), r)
+    # The reference is signed by a key in alice's gpg-agent, as with a YubiKey, for a tool that root runs.
+    vm.alice("export HOME=/home/alice; mkdir -p -m 700 ~/.gnupg; echo enable-ssh-support > ~/.gnupg/gpg-agent.conf; "
+             "gpg -q --batch --passphrase '' --quick-gen-key alice ed25519 cert never; "
+             "gpg -q --batch --passphrase '' --quick-add-key $(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}') ed25519 auth never; "
+             "gpg -K --with-colons --with-keygrip | awk -F: '/^grp/{g=$10} END{print g}' > ~/.gnupg/sshcontrol; gpg-connect-agent reloadagent /bye; "
+             "SSH_AUTH_SOCK=$(gpgconf --list-dirs agent-ssh-socket) ssh-add -L > /tmp/gpg.pub")
+    r = vm.root("sock=$(runuser -u alice -- gpgconf --list-dirs agent-ssh-socket); echo data > /tmp/data; "
+                "env SSH_AUTH_SOCK=$sock sigsum-submit -k /tmp/gpg.pub /tmp/data; grep -c signature= /tmp/data.req", check=False)
+    check("root's tool signs with a key in alice's gpg-agent", r.stdout.strip() == b"1", r)
+    # The log's part is played by a script that keeps what it is given: no test entry goes to the real log.
+    vm.put(b"#!/bin/sh\nfor f; do :; done\n[ -e /run/offline ] && exit 1\n(id -u; echo \"$@\") > /var/lib/better-sudo-published/seen\n"
+           b"cat /home/alice/.bashrc /dev/tpmrm0 >/dev/null 2>&1 && echo open; touch /usr/x 2>/dev/null && echo open\necho proof > $f.proof\n",
+           "/usr/bin/sigsum-submit")
+    check("a request to publish", approve(vm))
+    where = "/var/lib/better-sudo-published"
+    vm.root("touch /run/offline")
+    r = vm.root("systemctl start better-sudo-publish.service", check=False)
+    left = vm.root(f"ls {where}").stdout.split()
+    check("offline: the service fails, the statement stays", r.returncode != 0 and len(left) == 1, (r, left))
+    check("offline: sudo works", approve(vm))
+    vm.root("rm /run/offline; systemctl start better-sudo-publish.service")
+    got = vm.root(f"cat {where}/seen; ls {where}; cat $(ls {where}/state-*.json | tail -1)").stdout.decode()
+    check("back online: both are published", got.count(".json.proof") == 2 and '"seq":1,' in got, got)
+    check("with the state key, the token key and the domain", "/publish/state " in got and "/publish/token -d example.org" in got, got)
+    out = vm.root("journalctl -b -u better-sudo-publish -o cat --no-pager").stdout
+    check("the service reaches neither homes nor devices, and writes only there", b"open" not in out, out)
+    r = vm.alice(f"cat {where}/*.json && ls /var/lib/better-sudo")
+    check("alice reads what is published, not the log", b'"record"' in r.stdout and b"log.jsonl" not in r.stdout, r)
+    vm.root("/root/b/deploy/uninstall.sh")
+    r = vm.root(f"systemctl list-timers --all | grep -c better-sudo; ls {where} | grep -c json", check=False)
+    check("uninstall: no timer, the published files stay", r.stdout.split()[0] == b"0" and int(r.stdout.split()[1]) >= 4, r)
+
+
 def review(vm: VM) -> None:
     vm.install()
     state = "find /usr/local /etc/pam.d /etc/sudoers.d /var/lib/better-sudo -type f -newer /root/mark"
@@ -859,7 +898,7 @@ def review(vm: VM) -> None:
 
 
 GROUPS: dict[str, Callable[[VM], None]] = {
-    "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
+    "publish": publish, "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
 }
 
 if __name__ == "__main__":

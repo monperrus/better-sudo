@@ -6,6 +6,7 @@ for f in sudo sudo-i; do
 done
 if grep -l better-sudo-confirm /etc/pam.d/sudo /etc/pam.d/sudo-i; then echo "still in use, nothing removed" >&2; exit 1; fi
 rm -f /etc/sudoers.d/better-sudo
+"$(dirname "$0")/uninstall-publish.sh"
 if [ -f /etc/polkit-1/rules.d/00-better-sudo.rules ]; then
     rm -f /etc/polkit-1/rules.d/00-better-sudo.rules /etc/pam.d/polkit-1
     rm -f /etc/systemd/system/polkit-agent-helper@.service.d/better-sudo.conf

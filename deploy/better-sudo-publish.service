@@ -1,0 +1,21 @@
+[Unit]
+Description=Publishes hashes of the signed sudo log in the Sigsum log
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/better-sudo-publish state --key /var/lib/better-sudo/publish/state --token-key /var/lib/better-sudo/publish/token --domain @DOMAIN@
+TimeoutStartSec=15min
+# It reads the log and talks to the network: it can write its own directory, nothing else.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/better-sudo-published
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily publication of the state of the signed sudo log
+
+[Timer]
+# A fixed hour, so that it does not show when sudo is used. Persistent: after a day off, as soon as the machine is back.
+OnCalendar=*-*-* 12:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

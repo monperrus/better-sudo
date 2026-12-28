@@ -1,0 +1,278 @@
+#!/usr/bin/python3 -I
+"""Publishes the state of the signed sudo log in a public Sigsum log, and checks what was published.
+
+A Sigsum log only grows, and independent witnesses attest that. It gets hashes, never a command. Two keys make two kinds of entry:
+  reference key   signs /var/lib/better-sudo/reference.json, when it changes. In the YubiKey: root alone cannot use it.
+  state key       signs one statement a day: number and hash of the newest record, hash of the reference. A root-only file.
+Each signed file lies in one directory, readable by all, with its proof beside it (FILE.proof), to be copied anywhere.
+`check` is for another host: it needs that directory, both public keys and the policy, and trusts none of this machine's words.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DIR = "/var/lib/better-sudo-published"
+LOG = "/var/lib/better-sudo/log.jsonl"
+REFERENCE = "/var/lib/better-sudo/reference.json"
+POLICY = "/usr/local/lib/better-sudo/sigsum-policy"
+BIN = os.environ.get("BETTER_SUDO_SIGSUM_BIN", "/usr/bin")
+LEAF = 128
+
+
+def sha256(*parts: bytes) -> bytes:
+    return hashlib.sha256(b"".join(parts)).digest()
+
+
+def write(path: Path, data: bytes) -> None:
+    """All of it or nothing, also after a power cut."""
+    new = path.with_name(f".{path.name}.new")
+    with new.open("wb") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    new.replace(path)
+
+
+def submit(files: list[Path], args: argparse.Namespace) -> bool:
+    """The tool skips a file that has its proof, and the log takes a file it already has: trying again is harmless.
+    One file that fails does not hold up the others."""
+    good = True
+    token = ["-a", args.token_key, "-d", args.domain] if args.domain else []
+    for f in files:
+        r = subprocess.run([f"{BIN}/sigsum-submit", "-k", args.key, "-p", args.policy, *token, "-t", "120s", str(f)],
+                           capture_output=True, text=True, check=False)
+        if r.returncode or not Path(f"{f}.proof").exists():
+            print(f"{f.name}: not published: {r.stderr.strip()[-400:]}", file=sys.stderr)
+            good = False
+        else:
+            Path(f"{f}.proof").chmod(0o644)
+    return good
+
+
+def records(path: str) -> list[str]:
+    """The hash of each whole record; the last line may still be being written."""
+    lines = Path(path).read_bytes().split(b"\n")[:-1] if Path(path).exists() else []
+    return [sha256(x).hex() for x in lines]
+
+
+def state(args: argparse.Namespace) -> int:
+    where = Path(args.dir)
+    known = records(args.log)
+    statement = {"v": 1, "time": args.now, "seq": len(known) - 1 if known else None, "record": known[-1] if known else None,
+                 "reference": sha256(Path(args.reference).read_bytes()).hex()}
+    write(where / f"state-{args.now:012d}.json", json.dumps(statement, separators=(",", ":")).encode())
+    pending = [p for p in sorted(where.glob("state-*.json")) if not Path(f"{p}.proof").exists()]
+    return 0 if submit(pending, args) else 1
+
+
+def reference(args: argparse.Namespace) -> int:
+    data = Path(args.file).read_bytes()
+    path = Path(args.dir) / f"reference-{sha256(data).hex()[:16]}.json"
+    if not path.exists():
+        write(path, data)
+    return 0 if submit([path], args) else 1
+
+
+class Tree:
+    """A Merkle tree that only grows (RFC 6962): the roots of its full subtrees, largest first."""
+
+    def __init__(self) -> None:
+        self.size = 0
+        self.roots: list[bytes] = []
+        self.ours: dict[str, list[list[Any]]] = {}
+
+    def add(self, leaf: bytes, keys: set[str]) -> None:
+        if (key := leaf[96:].hex()) in keys:
+            self.ours.setdefault(key, []).append([self.size, leaf[:32].hex()])
+        node, n = sha256(b"\0", leaf), self.size
+        while n & 1:
+            node, n = sha256(b"\1", self.roots.pop(), node), n >> 1
+        self.roots.append(node)
+        self.size += 1
+
+    def root(self) -> bytes:
+        node = b""
+        for r in reversed(self.roots):
+            node = sha256(b"\1", r, node) if node else r
+        return node or sha256()
+
+    def grow(self, url: str, size: int, keys: set[str]) -> None:
+        while self.size < size:
+            with urllib.request.urlopen(f"{url}/get-leaves/{self.size}/{size}", timeout=60) as r:
+                lines = [x[5:].split() for x in r.read().decode().splitlines() if x.startswith("leaf=")]
+            leaves = [bytes.fromhex("".join(x)) for x in lines][:size - self.size]
+            if not leaves or any(len(x) != LEAF for x in leaves):
+                raise ValueError(f"{url}: no usable answer for entry {self.size}")
+            for x in leaves:
+                self.add(x, keys)
+
+
+def cached(path: str | None, keys: set[str], size: int) -> Tree:
+    tree = Tree()
+    if path:
+        try:
+            old = json.loads(Path(path).read_text())
+            if old["keys"] == sorted(keys) and old["size"] <= size:
+                tree.size, tree.roots, tree.ours = old["size"], [bytes.fromhex(x) for x in old["roots"]], old["ours"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return tree
+
+
+def key_hash(path: str) -> str:
+    kind, blob = Path(path).read_text().split()[:2]
+    if kind != "ssh-ed25519":
+        raise ValueError(f"{path}: not an ssh-ed25519 public key")
+    return sha256(base64.b64decode(blob)[-32:]).hex()
+
+
+class Entry:
+    """A published file whose proof holds, with what the proof says."""
+
+    def __init__(self, path: Path, proof: str) -> None:
+        self.name, self.data = path.name, path.read_bytes()
+        fields = [x.split("=", 1) for x in proof.splitlines() if "=" in x]
+        one = {k: v for k, v in fields if k != "cosignature"}
+        self.index, self.size, self.root = int(one.get("leaf_index", 0)), int(one["size"]), one["root_hash"]
+        self.time = max(int(v.split()[1]) for k, v in fields if k == "cosignature")
+        self.checksum = sha256(sha256(self.data)).hex()
+
+
+def entries(where: Path, kind: str, key: str, policy: str, problems: list[str]) -> list[Entry]:
+    good = []
+    for proof in sorted(where.glob(f"{kind}-*.json.proof")):
+        path = proof.with_suffix("")
+        if not path.exists():
+            problems.append(f"{proof.name}: no statement beside it")
+            continue
+        r = subprocess.run([f"{BIN}/sigsum-verify", "-k", key, "-p", policy, str(proof)], input=path.read_bytes(),
+                           capture_output=True, check=False)
+        if r.returncode:
+            problems.append(f"{proof.name}: does not prove {path.name}")
+        else:
+            good.append(Entry(path, proof.read_text()))
+    return sorted(good, key=lambda e: e.index)
+
+
+def follow(states: list[Entry], references: list[Entry], problems: list[str]) -> None:
+    """Each state must continue the one before it."""
+    published = {sha256(r.data).hex(): r.index for r in references}
+    before: dict[str, Any] = {}
+    for e in states:
+        s = json.loads(e.data)
+        if s["reference"] not in published:
+            problems.append(f"{e.name}: its reference {s['reference'][:16]} is not published")
+        elif before and before["reference"] == s["reference"]:
+            old, new = (-1 if x["seq"] is None else x["seq"] for x in (before, s))
+            if new < old:
+                problems.append(f"{e.name}: the log went back from record {old} to {new}")
+            elif new == old and s["record"] != before["record"]:
+                problems.append(f"{e.name}: record {new} changed since the state before")
+        elif before and published[s["reference"]] < published.get(before["reference"], -1):
+            problems.append(f"{e.name}: back to an older reference")
+        before = s
+
+
+def compare(states: list[Entry], references: list[Entry], args: argparse.Namespace, problems: list[str]) -> None:
+    """The published states against the log itself."""
+    now, known = sha256(Path(args.reference).read_bytes()).hex(), records(args.log)
+    if now not in {sha256(r.data).hex() for r in references}:
+        problems.append(f"{args.reference}: not published")
+    for e in states:
+        s = json.loads(e.data)
+        if s["reference"] != now or s["seq"] is None:
+            continue
+        if s["seq"] >= len(known):
+            problems.append(f"{e.name}: record {s['seq']} is not in the log")
+        elif known[s["seq"]] != s["record"]:
+            problems.append(f"{e.name}: record {s['seq']} differs from the log's")
+
+
+def check(args: argparse.Namespace) -> int:
+    problems: list[str] = []
+    where = Path(args.dir)
+    keys = {key_hash(args.state_key): "state", key_hash(args.reference_key): "reference"}
+    states = entries(where, "state", args.state_key, args.policy, problems)
+    references = entries(where, "reference", args.reference_key, args.policy, problems)
+    follow(states, references, problems)
+    if args.log:
+        compare(states, references, args, problems)
+    both = states + references
+    age = (args.now - max((e.time for e in states), default=0)) / 86400
+    if age > args.max_age:
+        problems.append(f"no state published for {age:.0f} days" if states else "no state published")
+    if both:
+        # The log's own list of entries, held against the tree that the witnesses of our newest proof have seen.
+        newest = max(both, key=lambda e: e.size)
+        url = next(x.split()[2] for x in Path(args.policy).read_text().splitlines() if x.split()[:1] == ["log"])
+        tree = cached(args.cache, set(keys), newest.size)
+        tree.grow(url, newest.size, set(keys))
+        if tree.root().hex() != newest.root and args.cache:
+            tree = Tree()
+            tree.grow(url, newest.size, set(keys))
+        if tree.root().hex() != newest.root:
+            problems.append(f"{url}: its entries are not those that the witnesses saw")
+        else:
+            if args.cache:
+                write(Path(args.cache), json.dumps({"keys": sorted(keys), "size": tree.size, "ours": tree.ours,
+                                                    "roots": [x.hex() for x in tree.roots]}).encode())
+            mine = {e.checksum for e in both}
+            for key, kind in keys.items():
+                problems += [f"entry {i} of {url}, made with the {kind} key: no statement for it here"
+                             for i, checksum in tree.ours.get(key, []) if checksum not in mine]
+    for p in problems:
+        print(p)
+    return 1 if problems else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    publishing = argparse.ArgumentParser(add_help=False)
+    publishing.add_argument("--key", required=True, help="the private key, or the public key of one in an ssh agent")
+    publishing.add_argument("--token-key", help="the key that the domain's TXT record names; the log limits entries per domain")
+    publishing.add_argument("--domain", help="that domain, without _sigsum_v1")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dir", default=DIR, help="the published files (default: %(default)s)")
+    common.add_argument("--policy", default=POLICY, help="the log and its witnesses (default: %(default)s)")
+    common.add_argument("--now", type=int, default=int(time.time()), help="for tests: the time")
+
+    p = commands.add_parser("state", parents=[common, publishing], help="publish today's state, and any that failed before (root)")
+    p.add_argument("--log", default=LOG)
+    p.add_argument("--reference", default=REFERENCE)
+    p.set_defaults(run=state)
+    p = commands.add_parser("reference", parents=[common, publishing], help="publish a reference")
+    p.add_argument("file", help="a copy of reference.json")
+    p.set_defaults(run=reference)
+    p = commands.add_parser("check", parents=[common], help="silent and exit 0 if all is well; else one line per problem and exit 1")
+    p.add_argument("--state-key", required=True, help="the public key")
+    p.add_argument("--reference-key", required=True, help="the public key")
+    p.add_argument("--log", help="also compare with this log (root)")
+    p.add_argument("--reference", default=REFERENCE, help="the reference used with --log")
+    p.add_argument("--max-age", type=float, default=7, help="days without a state before it is a problem (default: %(default)s)")
+    p.add_argument("--cache", help="a file, so that only new entries of the public log are fetched")
+    p.set_defaults(run=check)
+    args = parser.parse_args()
+    if "domain" in args and bool(args.domain) != bool(args.token_key):
+        parser.error("--domain and --token-key go together")
+    try:
+        return int(args.run(args))
+    except (OSError, ValueError, KeyError, StopIteration, urllib.error.URLError) as e:
+        print(f"better-sudo-publish: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
