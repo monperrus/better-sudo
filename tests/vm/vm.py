@@ -196,12 +196,16 @@ class VM:
     def touch(self) -> None:
         self.root("touch /run/touch")
 
-    def install(self) -> None:
-        self.root("mkdir -p /root/b/target/release /root/b/deploy /root/c")
-        for f in ("better-sudo-confirm", "better-sudo-log"):
-            self.put((ROOT / "target/release" / f).read_bytes(), f"/root/b/target/release/{f}")
+    def put_deploy(self) -> None:
+        self.root("mkdir -p /root/b/deploy")
         for f in filter(Path.is_file, (ROOT / "deploy").iterdir()):
             self.put(f.read_bytes(), f"/root/b/deploy/{f.name}")
+
+    def install(self) -> None:
+        self.root("mkdir -p /root/b/target/release /root/c")
+        self.put_deploy()
+        for f in ("better-sudo-confirm", "better-sudo-log"):
+            self.put((ROOT / "target/release" / f).read_bytes(), f"/root/b/target/release/{f}")
         source = Path(os.environ.get("SMORGASBOT", Path.home() / ".local/lib/agent-fleet/packages/smorgasbot/smorgasbot")) / "inference"
         self.root("mkdir -p /root/packages/smorgasbot/smorgasbot/inference/commands")
         for f in ("_messages.py", "commands/anthropic_completions.py"):
@@ -796,6 +800,35 @@ http.server.ThreadingHTTPServer(("127.0.0.1", 8099), H).serve_forever()
 '''
 
 
+# The checks of better-sudo-publish on this machine's own files; the proofs of the public log are tests/publish.py's part.
+RECEIPTS = '''import argparse, base64, hashlib, importlib.machinery, importlib.util, json, pathlib, sys, tempfile, types
+loader = importlib.machinery.SourceFileLoader("tool", "/usr/local/sbin/better-sudo-publish")
+tool = importlib.util.module_from_spec(importlib.util.spec_from_loader("tool", loader))
+sys.dont_write_bytecode = True
+loader.exec_module(tool)
+how = sys.argv[1:]
+where, log, reference = pathlib.Path(tempfile.mkdtemp()), pathlib.Path(tool.LOG).read_bytes(), pathlib.Path(tool.REFERENCE)
+lines = [tool.receipt(i, x) for i, x in enumerate(log.splitlines())]
+def flip(text, at):
+    b = bytearray(base64.b64decode(text)); b[at] ^= 1; return base64.b64encode(b).decode()
+if how == ["sig"]: lines[0]["touch"]["sig"] = flip(lines[0]["touch"]["sig"], -1)
+if how == ["untouched"]: lines[0]["touch"]["authdata"] = flip(lines[0]["touch"]["authdata"], 34)
+if how == ["attest"]: lines[0]["tpm"]["attest"] = flip(lines[0]["tpm"]["attest"], -1)
+if how == ["gap"]: del lines[0]; lines = [x | {"seq": i} for i, x in enumerate(lines)]
+data = "".join(json.dumps(x) + "\\n" for x in lines).encode()
+(where / "receipts-1.jsonl").write_bytes(data)
+s = {"v": 2, "seq": len(lines) - 1, "record": "", "reference": hashlib.sha256(reference.read_bytes()).hexdigest(), "receipts": hashlib.sha256(data).hexdigest()}
+states = [types.SimpleNamespace(name="state-1.json", data=json.dumps(s).encode())]
+references, problems = [types.SimpleNamespace(name="r", data=reference.read_bytes())], []
+if how == ["log"]:
+    copy = where / "log"; copy.write_bytes(log.replace(b\'"argv":["\', b\'"argv":["X\', 1))
+    tool.compare(states, references, where, argparse.Namespace(log=str(copy), reference=str(reference)), problems)
+else:
+    tool.approvals(states, references, where, {}, problems)
+print("\\n".join(problems) or f"{len(lines)} receipts")
+'''
+
+
 def publish(vm: VM) -> None:
     vm.install()
     r = vm.root("/root/b/deploy/install-publish.sh example.org", timeout=150)
@@ -820,7 +853,7 @@ def publish(vm: VM) -> None:
     vm.root("touch /run/offline")
     r = vm.root("systemctl start better-sudo-publish.service", check=False)
     left = vm.root(f"ls {where}").stdout.split()
-    check("offline: the service fails, the statement stays", r.returncode != 0 and len(left) == 1, (r, left))
+    check("offline: the service fails, the statement stays", r.returncode != 0 and [x.split(b"-")[0] for x in left] == [b"receipts", b"state"], (r, left))
     check("offline: sudo works", approve(vm))
     vm.root("rm /run/offline; systemctl start better-sudo-publish.service")
     got = vm.root(f"cat {where}/seen; ls {where}; cat $(ls {where}/state-*.json | tail -1)").stdout.decode()
@@ -830,9 +863,94 @@ def publish(vm: VM) -> None:
     check("the service reaches neither homes nor devices, and writes only there", b"open" not in out, out)
     r = vm.alice(f"cat {where}/*.json && ls /var/lib/better-sudo")
     check("alice reads what is published, not the log", b'"record"' in r.stdout and b"log.jsonl" not in r.stdout, r)
+    # What another host makes of the receipts, against `better-sudo-log verify`: both read real signatures.
+    vm.put(RECEIPTS.encode(), "/root/receipts.py")
+    receipts = lambda *how: vm.root(" ".join(["python3 /root/receipts.py", *how]), check=False).stdout.decode().splitlines()  # noqa: E731
+    got = receipts()
+    check("receipts: every approval is good, as verify says", got == [f"{count(vm)} receipts"] and verify(vm) == [], (got, verify(vm)))
+    for how, word in [("sig", "no valid touch"), ("untouched", "no valid touch"), ("attest", "no valid TPM"), ("gap", "expected"), ("log", "another request")]:
+        got = receipts(how)
+        check(f"receipts, {how} changed: found", any(word in x for x in got), got)
     vm.root("/root/b/deploy/uninstall.sh")
     r = vm.root(f"systemctl list-timers --all | grep -c better-sudo; ls {where} | grep -c json", check=False)
     check("uninstall: no timer, the published files stay", r.stdout.split()[0] == b"0" and int(r.stdout.split()[1]) >= 4, r)
+
+
+def witness(vm: VM) -> None:
+    """The host that watches: what the key of the sender can do there, and what the check says."""
+    def alice(command: str) -> subprocess.CompletedProcess[bytes]:
+        return vm.alice(f"export HOME=/home/alice; {command}")
+
+    vm.put_deploy()
+    vm.root("set -e; test -x /usr/bin/rrsync; usermod -p '*' alice; usermod -p '*' root; echo 'UsePAM no' > /etc/ssh/sshd_config.d/00-test.conf; systemctl reload ssh; "
+            "mkdir -p /root/d; printf '#!/bin/sh\\nexit 0\\n' > /root/d/sigsum-verify; chmod 755 /root/d/sigsum-verify")
+    r = alice("set -e; mkdir -p /tmp/out; ssh-keygen -q -t ecdsa -N '' -f ~/.ssh/sender; ssh-keyscan localhost > ~/.ssh/known_hosts 2>/dev/null; "
+              "cp ~/.ssh/sender.pub /tmp/")
+    check("the sender has a key", r.returncode == 0, r)
+    vm.root("cp /tmp/sender.pub /root/d; for k in state reference-1; do ssh-keygen -q -t ed25519 -N '' -f /root/$k; cp /root/$k.pub /root/d; done")
+    install = "/root/b/deploy/install-witness.sh /root/d https://example.org/x"
+    r = vm.root(install, timeout=60)
+    check("install-witness.sh prints the token's hash and the keys", re.search(rb"^[0-9a-f]{64}$", r.stdout, re.M) and r.stdout.count(b"SHA256:") == 3, r)
+    again = vm.root(install, timeout=60)
+    check("a second time: the same", again.stdout == r.stdout, again)
+    check("the token is not in a file in clear", vm.root("grep -c '' /etc/credstore.encrypted/sudo-witness.notify-token; stat -c %a /etc/credstore.encrypted").stdout.split()[1] == b"700")
+
+    where, to = "/var/lib/sudo-witness/published", "sudo-witness@localhost"
+    ssh = "ssh -i ~/.ssh/sender -o BatchMode=yes -o IdentitiesOnly=yes"
+    send = f"rsync -rt -e '{ssh}'"
+    alice("echo one > /tmp/out/a; echo two > /tmp/out/b")
+    r = alice(f"{send} /tmp/out/ {to}:")
+    check("the sender can add files", r.returncode == 0 and vm.root(f"cat {where}/a {where}/b").stdout == b"one\ntwo\n", r)
+    alice("echo changed > /tmp/out/a; rm /tmp/out/b; ln -s /etc/shadow /tmp/out/link")
+    alice(f"{send} -l --ignore-times /tmp/out/ {to}:")
+    alice(f"{send} --inplace --append /tmp/out/ {to}:")
+    alice(f"{send} --delete /tmp/out/ {to}:")
+    alice(f"{send} --remove-source-files {to}: /tmp/got/")
+    check("it cannot replace, extend or delete one", vm.root(f"cat {where}/a {where}/b", check=False).stdout == b"one\ntwo\n",
+          vm.root(f"ls -la {where}; cat {where}/a", check=False))
+    check("nor read them back", alice("ls /tmp/got/ 2>/dev/null").stdout == b"")
+    check("a link does not lead out", b"root:" not in vm.root(f"cat {where}/link 2>/dev/null", check=False).stdout)
+    alice(f"{send} /tmp/out/a {to}:/../../../../tmp/escaped; {send} /tmp/out/a {to}:../escaped; {send} /tmp/out/a {to}:../.ssh/authorized_keys2")
+    check("nor write elsewhere", vm.root("ls /tmp/escaped /var/lib/sudo-witness/escaped /var/lib/sudo-witness/.ssh/authorized_keys2 2>/dev/null", check=False).stdout == b"")
+    for name, command in [("a shell", f"{ssh} {to} id"), ("a terminal", f"echo id | {ssh} -tt {to}"),
+                          ("sftp", f"echo ls | sftp -i ~/.ssh/sender -o BatchMode=yes -b - {to}")]:
+        r = alice(command)
+        check(f"it gets no {name}", r.returncode != 0 and b"uid=" not in r.stdout, r)
+    r = alice(f"timeout 5 {ssh} -N -o ExitOnForwardFailure=yes -R 9977:localhost:22 {to}")
+    check("it forwards no port back", b"forwarding failed" in r.stderr, r)
+    r = alice(f"(timeout 4 {ssh} -N -L 9978:localhost:22 {to} & sleep 2; timeout 1 bash -c 'head -c 3 < /dev/tcp/127.0.0.1/9978')")
+    check("nor forth", b"SSH" not in r.stdout, r)
+    r = alice("id sudo-witness >/dev/null && echo x > /usr/local/lib/sudo-witness/x; systemctl stop sudo-witness.timer; "
+                 "systemctl is-active sudo-witness.timer; echo y > /var/lib/sudo-witness/published/y")
+    check("another user of the host can change or stop nothing", b"inactive" not in r.stdout and b"active" in r.stdout
+          and vm.root(f"ls /usr/local/lib/sudo-witness/x {where}/y 2>/dev/null", check=False).stdout == b"", r)
+
+    # The message: a receiver here, plain http.
+    vm.put(b"""import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        open("/root/told", "ab").write(self.headers["Authorization"].encode() + b" " + body + b"\\n")
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", 8098), H).serve_forever()
+""", "/root/receiver.py")
+    vm.root("systemd-run --quiet python3 /root/receiver.py; echo http://127.0.0.1:8098/ > /usr/local/lib/sudo-witness/notify-url; sleep 1; rm -f /root/told; "
+            "systemctl start sudo-witness.service", timeout=60)
+    told = vm.root("cat /root/told", check=False).stdout.decode()
+    hashed = vm.root("cut -d' ' -f2 /root/told | tr -d '\\n' | sha256sum | cut -c1-64", check=False).stdout
+    check("nothing published yet: the operator is told, with the token", "no state published" in told and '"high"' in told and hashed.strip() in again.stdout, told)
+    check("a check with a problem is not a good one", vm.root("cat /var/lib/sudo-witness-check/last-good", check=False).returncode != 0)
+    vm.root("printf '#!/bin/sh\\nexit 0\\n' > /usr/local/lib/sudo-witness/better-sudo-publish; rm /root/told; systemctl start sudo-witness.service")
+    r = alice("cat /var/lib/sudo-witness-check/last-good")
+    check("all well: silent, and the time is there for all to read", r.stdout.strip().isdigit() and vm.root("cat /root/told", check=False).stdout == b"", r)
+    vm.root("printf '#!/bin/sh\\necho broken >&2; exit 2\\n' > /usr/local/lib/sudo-witness/better-sudo-publish; systemctl start sudo-witness.service")
+    check("the check itself fails: told", b"broken" in vm.root("cat /root/told", check=False).stdout)
+    vm.root("echo http://127.0.0.1:1/ > /usr/local/lib/sudo-witness/notify-url")
+    check("no way to tell: the unit fails", vm.root("systemctl start sudo-witness.service", check=False).returncode != 0)
+    vm.root("/root/b/deploy/uninstall-witness.sh")
+    r = alice(f"{send} /tmp/out/a {to}:late")
+    check("uninstall: no entry, no timer, the files stay", r.returncode != 0 and vm.root(f"ls {where}; systemctl list-timers --all | grep -c witness", check=False).stdout.split()[-1] == b"0"
+          and b"a" in vm.root(f"ls {where}").stdout.split(), r)
 
 
 def review(vm: VM) -> None:
@@ -898,7 +1016,7 @@ def review(vm: VM) -> None:
 
 
 GROUPS: dict[str, Callable[[VM], None]] = {
-    "publish": publish, "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
+    "publish": publish, "witness": witness, "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
 }
 
 if __name__ == "__main__":

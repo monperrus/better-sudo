@@ -3,9 +3,12 @@
 
 A Sigsum log only grows, and independent witnesses attest that. It gets hashes, never a command. Two keys make two kinds of entry:
   reference key   signs /var/lib/better-sudo/reference.json, when it changes. In the YubiKey: root alone cannot use it.
-  state key       signs one statement a day: number and hash of the newest record, hash of the reference. A root-only file.
+  state key       signs one statement a day: number and hash of the newest record, hash of the reference, hash of the receipts.
+                  A root-only file.
 Each signed file lies in one directory, readable by all, with its proof beside it (FILE.proof), to be copied anywhere.
-`check` is for another host: it needs that directory, both public keys and the policy, and trusts none of this machine's words.
+Beside a statement lie the receipts of the records since the one before: what the YubiKey and the TPM signed, never the command.
+`check` is for another host: it needs that directory, both public keys, the policy and openssl, and trusts none of this machine's
+words: each approval must have the YubiKey's signature and the next value of the TPM's counter.
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +31,7 @@ LOG = "/var/lib/better-sudo/log.jsonl"
 REFERENCE = "/var/lib/better-sudo/reference.json"
 POLICY = "/usr/local/lib/better-sudo/sigsum-policy"
 BIN = os.environ.get("BETTER_SUDO_SIGSUM_BIN", "/usr/bin")
+OPENSSL = "/usr/bin/openssl"
 LEAF = 128
 
 
@@ -47,32 +52,56 @@ def write(path: Path, data: bytes) -> None:
 
 def submit(files: list[Path], args: argparse.Namespace) -> bool:
     """The tool skips a file that has its proof, and the log takes a file it already has: trying again is harmless.
-    One file that fails does not hold up the others."""
-    good = True
+    It stops at the first that fails: the entries must be in the order of the statements."""
     token = ["-a", args.token_key, "-d", args.domain] if args.domain else []
     for f in files:
         r = subprocess.run([f"{BIN}/sigsum-submit", "-k", args.key, "-p", args.policy, *token, "-t", "120s", str(f)],
                            capture_output=True, text=True, check=False)
         if r.returncode or not Path(f"{f}.proof").exists():
             print(f"{f.name}: not published: {r.stderr.strip()[-400:]}", file=sys.stderr)
-            good = False
-        else:
-            Path(f"{f}.proof").chmod(0o644)
-    return good
+            return False
+        Path(f"{f}.proof").chmod(0o644)
+    return True
 
 
-def records(path: str) -> list[str]:
-    """The hash of each whole record; the last line may still be being written."""
-    lines = Path(path).read_bytes().split(b"\n")[:-1] if Path(path).exists() else []
-    return [sha256(x).hex() for x in lines]
+def records(path: str) -> list[bytes]:
+    """Each whole record; the last line may still be being written."""
+    return Path(path).read_bytes().split(b"\n")[:-1] if Path(path).exists() else []
+
+
+def receipt(seq: int, record: bytes) -> dict[str, Any] | None:
+    """The two hashes of the request that were signed (src/signed.rs), and the signatures. The request holds a random nonce:
+    nobody can find the command by trying."""
+    try:
+        r = json.loads(record)
+        request = json.dumps(r["request"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        return {"seq": seq, "challenge": sha256(b"hardware-sudo request v1\n", request).hex(),
+                "sealed": sha256(b"hardware-sudo record v1\n", request).hex(),
+                "touch": {k: r["touch"][k] for k in ("authdata", "key", "sig")},
+                "tpm": r["tpm"] and {k: r["tpm"][k] for k in ("attest", "sig")}}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def receipts_of(state_name: str) -> str:
+    return state_name.replace("state-", "receipts-", 1) + "l"
 
 
 def state(args: argparse.Namespace) -> int:
     where = Path(args.dir)
     known = records(args.log)
-    statement = {"v": 1, "time": args.now, "seq": len(known) - 1 if known else None, "record": known[-1] if known else None,
-                 "reference": sha256(Path(args.reference).read_bytes()).hex()}
-    write(where / f"state-{args.now:012d}.json", json.dumps(statement, separators=(",", ":")).encode())
+    now = sha256(Path(args.reference).read_bytes()).hex()
+    # Go on after the last statement about this same log; the first one with receipts has them all.
+    last = max(where.glob("state-*.json"), default=None)
+    old = json.loads(last.read_bytes()) if last else {}
+    done = -1 if old.get("v") != 2 or old["reference"] != now or old["seq"] is None else old["seq"]
+    new = "".join(json.dumps(receipt(i, known[i]), separators=(",", ":")) + "\n" for i in range(done + 1, len(known))).encode()
+    name = f"state-{args.now:012d}.json"
+    if new:
+        write(where / receipts_of(name), new)
+    statement = {"v": 2, "time": args.now, "seq": len(known) - 1 if known else None, "record": sha256(known[-1]).hex() if known else None,
+                 "reference": now, "receipts": sha256(new).hex() if new else None}
+    write(where / name, json.dumps(statement, separators=(",", ":")).encode())
     pending = [p for p in sorted(where.glob("state-*.json")) if not Path(f"{p}.proof").exists()]
     return 0 if submit(pending, args) else 1
 
@@ -119,14 +148,21 @@ class Tree:
                 self.add(x, keys)
 
 
-def cached(path: str | None, keys: set[str], size: int) -> Tree:
+def read_cache(path: str | None) -> dict[str, Any]:
+    try:
+        old = json.loads(Path(path).read_text()) if path else {}
+        return old if isinstance(old, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cached(old: dict[str, Any], keys: set[str], size: int) -> Tree:
     tree = Tree()
-    if path:
+    if old:
         try:
-            old = json.loads(Path(path).read_text())
             if old["keys"] == sorted(keys) and old["size"] <= size:
                 tree.size, tree.roots, tree.ours = old["size"], [bytes.fromhex(x) for x in old["roots"]], old["ours"]
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             pass
     return tree
 
@@ -184,7 +220,125 @@ def follow(states: list[Entry], references: list[Entry], problems: list[str]) ->
         before = s
 
 
-def compare(states: list[Entry], references: list[Entry], args: argparse.Namespace, problems: list[str]) -> None:
+def signed_by(pem: str, data: bytes, signature: str) -> bool:
+    """ECDSA P-256 with SHA-256."""
+    with tempfile.TemporaryDirectory() as d:
+        key, sig = Path(d, "key"), Path(d, "sig")
+        key.write_text(pem)
+        sig.write_bytes(base64.b64decode(signature, validate=True))
+        return subprocess.run([OPENSSL, "dgst", "-sha256", "-verify", str(key), "-signature", str(sig)], input=data,
+                              capture_output=True, check=False).returncode == 0
+
+
+def touched(r: dict[str, Any], reference: dict[str, Any], signatures: bool) -> bool:
+    """A FIDO2 assertion: the YubiKey signs its own data (site, "touched" flag), then the challenge."""
+    raw, key = base64.b64decode(r["touch"]["authdata"], validate=True), r["touch"]["key"]
+    data = raw[2:]
+    if raw[:1] != b"\x58" or raw[1:2] != bytes([len(data)]) or len(data) < 37 or key not in reference["keys"]:
+        return False
+    if data[:32] != sha256(reference["origin"].encode()) or not data[32] & 1:
+        return False
+    point = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004") + base64.b64decode(key, validate=True)
+    pem = f"-----BEGIN PUBLIC KEY-----\n{base64.b64encode(point).decode()}\n-----END PUBLIC KEY-----\n"
+    return not signatures or signed_by(pem, data + bytes.fromhex(r["challenge"]), r["touch"]["sig"])
+
+
+def counted(r: dict[str, Any], reference: dict[str, Any], signatures: bool) -> int | None:
+    """The counter value in a TPMS_ATTEST of TPM2_NV_Certify, if it is about this counter and this request."""
+    b = base64.b64decode(r["tpm"]["attest"], validate=True)
+
+    def take(n: int) -> bytes:
+        nonlocal b
+        if len(b) < n:
+            raise ValueError("a short certificate")
+        head, b = b[:n], b[n:]
+        return head
+
+    def sized() -> bytes:
+        return take(int.from_bytes(take(2), "big"))
+
+    whole, tpm = b, reference["tpm"]
+    if take(6) != b"\xffTCG\x80\x14":
+        return None
+    sized()
+    if sized() != bytes.fromhex(r["sealed"]):
+        return None
+    take(25)
+    name, offset, value = sized(), take(2), sized()
+    if not tpm or name != bytes.fromhex(tpm["index"]) or offset != b"\0\0" or len(value) != 8 or b:
+        return None
+    if signatures and not signed_by(tpm["key"], whole, r["tpm"]["sig"]):
+        return None
+    return int.from_bytes(value, "big")
+
+
+def approvals(states: list[Entry], references: list[Entry], where: Path, memory: dict[str, Any], problems: list[str]) -> None:
+    """Every approval, from its receipt. `memory`: which files had only good signatures, which gaps of the TPM were told."""
+    published = {sha256(r.data).hex(): json.loads(r.data) for r in references}
+    good, told = set(memory.get("signatures", [])), set(memory.get("told", []))
+    before: dict[str, Any] = {}
+    seen: set[str] = set()
+    counter: int | None = None
+    for e in states:
+        s = json.loads(e.data)
+        if s["reference"] not in published:
+            continue
+        reference = published[s["reference"]]
+        if before.get("reference") != s["reference"]:
+            # The YubiKey signed for this start: another log, or this one with other keys.
+            before, seen, counter = {}, set(), (reference["tpm"] or {}).get("first")
+        if s["v"] == 1:
+            if before.get("v") == 2:
+                problems.append(f"{e.name}: has no receipts, the state before had")
+            continue
+        first = 0 if not before or before["seq"] is None else before["seq"] + 1
+        last = -1 if s["seq"] is None else s["seq"]
+        before = s
+        if last < first and s["receipts"] is None:
+            continue
+        path = where / receipts_of(e.name)
+        data = path.read_bytes() if path.exists() else b""
+        if sha256(data).hex() != s["receipts"]:
+            problems.append(f"{path.name}: not the receipts that {e.name} names")
+            counter = None  # said once: go on from the next value there is
+            continue
+        lines = data.splitlines()
+        if len(lines) != last + 1 - first:
+            problems.append(f"{path.name}: {len(lines)} receipts, expected {last + 1 - first}")
+        mark = sha256(bytes.fromhex(s["reference"]), data).hex()
+        clean, signatures = True, mark not in good
+        for i, line in enumerate(lines, first):
+            bad: list[str] = []
+            try:
+                r = json.loads(line)
+                if r["seq"] != i:
+                    bad.append(f"record {i}: its receipt is of record {r['seq']}")
+                if r["challenge"] in seen:
+                    bad.append(f"record {i}: the same approval twice")
+                seen.add(r["challenge"])
+                if not touched(r, reference, signatures):
+                    bad.append(f"record {i}: no valid touch")
+                if r["tpm"] is None:
+                    if (gap := f"{s['reference']} {i}") not in told:
+                        problems.append(f"{e.name}: record {i}: uncertified, the TPM did not answer (said once)")
+                        told.add(gap)
+                elif (n := counted(r, reference, signatures)) is None:
+                    bad.append(f"record {i}: no valid TPM certificate")
+                    counter = None if counter is None else counter + 1
+                else:
+                    if counter is not None and n != counter:
+                        bad.append(f"record {i}: counter is {n}, expected {counter}: approvals are missing, or were made again")
+                    counter = n + 1
+            except (ValueError, KeyError, TypeError):
+                bad.append(f"record {i}: not a receipt")
+            problems += [f"{e.name}: {x}" for x in bad]
+            clean = clean and not bad
+        if clean:
+            good.add(mark)
+    memory["signatures"], memory["told"] = sorted(good), sorted(told)
+
+
+def compare(states: list[Entry], references: list[Entry], where: Path, args: argparse.Namespace, problems: list[str]) -> None:
     """The published states against the log itself."""
     now, known = sha256(Path(args.reference).read_bytes()).hex(), records(args.log)
     if now not in {sha256(r.data).hex() for r in references}:
@@ -195,8 +349,13 @@ def compare(states: list[Entry], references: list[Entry], args: argparse.Namespa
             continue
         if s["seq"] >= len(known):
             problems.append(f"{e.name}: record {s['seq']} is not in the log")
-        elif known[s["seq"]] != s["record"]:
+        elif sha256(known[s["seq"]]).hex() != s["record"]:
             problems.append(f"{e.name}: record {s['seq']} differs from the log's")
+        path = where / receipts_of(e.name)
+        for line in path.read_bytes().splitlines() if path.exists() else []:
+            r = json.loads(line)
+            if r and r["seq"] < len(known) and receipt(r["seq"], known[r["seq"]]) != r:
+                problems.append(f"{path.name}: record {r['seq']} was signed for another request than the log's")
 
 
 def check(args: argparse.Namespace) -> int:
@@ -206,8 +365,11 @@ def check(args: argparse.Namespace) -> int:
     states = entries(where, "state", [args.state_key], args.policy, problems)
     references = entries(where, "reference", args.reference_key, args.policy, problems)
     follow(states, references, problems)
+    memory = read_cache(args.cache)
+    told = {k: memory.get(k, []) for k in ("signatures", "told")}
+    approvals(states, references, where, told, problems)
     if args.log:
-        compare(states, references, args, problems)
+        compare(states, references, where, args, problems)
     both = states + references
     age = (args.now - max((e.time for e in states), default=0)) / 86400
     if age > args.max_age:
@@ -216,7 +378,7 @@ def check(args: argparse.Namespace) -> int:
         # The log's own list of entries, held against the tree that the witnesses of our newest proof have seen.
         newest = max(both, key=lambda e: e.size)
         url = next(x.split()[2] for x in Path(args.policy).read_text().splitlines() if x.split()[:1] == ["log"])
-        tree = cached(args.cache, set(keys), newest.size)
+        tree = cached(memory, set(keys), newest.size)
         tree.grow(url, newest.size, set(keys))
         if tree.root().hex() != newest.root and args.cache:
             tree = Tree()
@@ -225,7 +387,7 @@ def check(args: argparse.Namespace) -> int:
             problems.append(f"{url}: its entries are not those that the witnesses saw")
         else:
             if args.cache:
-                write(Path(args.cache), json.dumps({"keys": sorted(keys), "size": tree.size, "ours": tree.ours,
+                write(Path(args.cache), json.dumps(told | {"keys": sorted(keys), "size": tree.size, "ours": tree.ours,
                                                     "roots": [x.hex() for x in tree.roots]}).encode())
             mine = {e.checksum for e in both}
             for key, kind in keys.items():

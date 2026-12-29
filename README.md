@@ -132,7 +132,8 @@ its operator. That does not prevent the swap; it leaves evidence that the attack
  ───────────                                 ──────────                              ────────────
  reference.json ──YubiKey signs, touch──►  ┌──────────────────┐
                                            │  Sigsum log       │──every entry──►  better-sudo-publish check
- newest record  ──daily, root's key─────►  │  only ever grows  │                    ▲
+ newest record, ──daily, root's key─────►  │  only ever grows  │                    ▲
+ receipts                                  │                   │                    │
         │                                  └────────▲─────────┘                    │
         │                                 2 of 3 independent witnesses             │
         │                                 sign that it only grew                   │
@@ -157,7 +158,11 @@ like those that list every web certificate, reduced to the minimum: an entry is 
 | Entry | When | Signed with | What its hash is of |
 |---|---|---|---|
 | reference | when `reference.json` changes | an Ed25519 key in the YubiKey, with a touch | the public keys and the first counter value, against which the log is checked |
-| state | daily at noon | a file that only root can read | number and hash of the newest record, hash of the reference, time |
+| state | daily at noon | a file that only root can read | number and hash of the newest record, hash of the reference, hash of the new receipts, time |
+
+A **receipt** is what the YubiKey and the TPM signed for one record: two hashes of the request, the two signatures and the counter, not the
+request. The receipts themselves go only to the host that checks, not to the public log. The request has a random number in it, so nobody can
+find the command by trying.
 
 Two keys, because an entry does not say what it is about. Root can sign a false state, and that shows; it cannot sign a new reference
 without your touch.
@@ -202,24 +207,47 @@ better-sudo-publish check --dir published --state-key state.pub --reference-key 
     --policy sigsum-policy --cache cache.json
 ```
 
-Silent if all is well. It checks each proof, reads the whole public log, makes sure that this is the log the witnesses saw, and reports:
+Silent if all is well. It checks each receipt: the YubiKey's signature with the touch, the TPM's, and that the counter goes up by exactly one
+from each approval to the next. So an approval cannot be invented, left out, or made again, though this host never sees a command. It needs
+`openssl` for that. It checks each proof, reads the whole public log, makes sure that this is the log the witnesses saw, and reports:
 
 - an entry made with one of the keys for which it has no file: somebody else used the key, or a file was withheld;
 - a state that names an unpublished or an older reference, goes back to a lower number, or gives another hash for the same record;
 - no state for 7 days.
 
-That the published hashes match the records takes the log itself. On the laptop: the same command with `sudo` and
+It learns how many approvals there were between two states, and the counter's value; not what was approved, for whom or at what hour.
+
+That the receipts and hashes belong to the commands in the log takes the log itself. On the laptop: the same command with `sudo` and
 `--log /var/lib/better-sudo/log.jsonl`. If you no longer trust the laptop, take the log and `reference.json` to another host, and add
 `--log log.jsonl --reference reference.json` there.
 
 One file by hand, without this project's code: `sigsum-verify -k reference-key.pub -p sigsum-policy X.json.proof < X.json`
 
+### Put the check out of reach
+
+A check that the laptop's malware can switch off is worth little, and the ssh key you use every day usually gives that malware a shell on your
+other hosts. So on the host that checks, the check belongs to root, and the laptop may only add files:
+
+```bash
+sudo ./deploy/install-witness.sh DIR https://example.org/messages   # on that host; DIR: the public keys and sigsum-verify, see its header
+rsync -rt --ignore-existing -e 'ssh -i SENDER_KEY' /var/lib/better-sudo-published/ sudo-witness@HOST:   # on the laptop, hourly
+```
+
+- The account `sudo-witness` has one key, which can add a file and do nothing else: not read, replace or delete one, no shell, no forwarding.
+- The check runs daily as another account, `sudo-witness-check`. Its program and the pinned keys are root's.
+- If something is wrong, it sends a JSON message to the URL, with a token of its own that is made there and kept encrypted.
+- Every user of that host can read the results: `journalctl -u sudo-witness`, and the time of the last good check in
+  `/var/lib/sudo-witness-check/last-good`. Watch that file from a third host if a check that has stopped must not go unseen.
+
+This holds as long as your account on that host cannot become root there without a touch.
+
 ### What root on the laptop can still do
 
 - Stop publishing. The check reports it after 7 days.
-- Change records made since the last state: up to a day of them. The YubiKey's signatures and the TPM's counter still cover those.
-- Rebuild the log and go on publishing. The old entries contradict it: for the host that checks, as soon as the number of the newest
-  record falls or its reference changes, otherwise when you compare with `--log`.
+- Hide an approval, or rebuild the log: the counter then jumps, and the next check reports it. Rebuilding also takes a touch for each command.
+- Between an approval and the next noon, replace the request in the log. The receipt that follows still counts it; `verify` on the laptop
+  shows that the signature is of another request.
+- Send false files. The check reports them, and they stay.
 
 Turn it off with `sudo ./deploy/uninstall-publish.sh`. What is in the public log stays there forever.
 
@@ -229,7 +257,7 @@ Turn it off with `sudo ./deploy/uninstall-publish.sh`. What is in the public log
 and Sigsum's public test log), and in throwaway VMs (KVM, 2 GB each): `tests/vm/provision.sh` once, then
 `cargo build --release --bins --example attack` and `tests/vm/run.sh attacks refusals screens stress`, then
 `tests/vm/run.sh review timeout compositor polkit` and
-`tests/vm/run.sh log signatures tpm publish`. They need `swtpm`, and use a software key in place of the YubiKey. The `review` group and
+`tests/vm/run.sh log signatures tpm publish witness`. They need `swtpm`, and use a software key in place of the YubiKey. The `review` group and
 the install step of the others use the smorgasbot package installed on this machine (`SMORGASBOT` names another copy).
 
 ## Status

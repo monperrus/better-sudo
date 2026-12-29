@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
 """Checks deploy/better-sudo-publish against a log and its tools that are faked here: no network, no key, no root.
 
-tests/publish.py            all the attacks, some seconds
+tests/publish.py            all the attacks, under a minute
+tests/publish.py states     those on what is published; `receipts`: those on the signatures of each approval
 tests/publish.py --network  one round with the real tools and the public test log of Sigsum (random data, new keys)
 """
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "deploy/better-sudo-publish"
 DAY = 86400
+PARTS = ("states", "receipts")
 failed = 0
 
 
@@ -70,13 +76,35 @@ sys.exit(0 if f"fake={hashlib.sha256((key + message + proof.split('fake=')[0]).e
 """
 
 
+class Signer:
+    """A P-256 key: the YubiKey's or the TPM's part."""
+
+    def __init__(self, tmp: Path, name: str) -> None:
+        self.file = tmp / f"{name}.pem"
+        self.openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(self.file))
+        self.pem = self.openssl("pkey", "-in", str(self.file), "-pubout").decode()
+        self.point = base64.b64encode(self.openssl("pkey", "-in", str(self.file), "-pubout", "-outform", "DER")[-64:]).decode()
+
+    def openssl(self, *args: str, data: bytes = b"") -> bytes:
+        return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
+
+    def sign(self, data: bytes) -> str:
+        return base64.b64encode(self.openssl("dgst", "-sha256", "-sign", str(self.file), data=data)).decode()
+
+
+ORIGIN = "pam://test"
+INDEX = b"\0\x0b" + bytes(range(32))
+
+
 class World:
     """beethoven's files, the public log, and what the checker keeps."""
 
     def __init__(self, tmp: Path, url: str) -> None:
         self.tmp, self.dir, self.log, self.reference = tmp, tmp / "published", tmp / "log.jsonl", tmp / "reference.json"
         self.dir.mkdir()
-        self.reference.write_text('{"keys":["one"]}')
+        self.yubikey, self.tpm, self.other = (Signer(tmp, x) for x in ("yubikey", "tpm", "other"))
+        self.counter = 3
+        self.refer()
         self.log.write_text("")
         (tmp / "policy").write_text(f"# test\nlog {'ab' * 32} {url}\n")
         self.bin = tmp / "bin"
@@ -94,14 +122,44 @@ class World:
         self.now = int(time.time()) - 30 * DAY
         self.fill(5)
 
+    def copy(self, tmp: Path) -> World:
+        """The same start for the next attack, without making keys and signatures again."""
+        shutil.copytree(self.tmp, tmp, dirs_exist_ok=True)
+        w = copy.copy(self)
+        w.tmp, w.dir, w.log, w.reference, w.bin = tmp, tmp / "published", tmp / "log.jsonl", tmp / "reference.json", tmp / "bin"
+        submit = w.bin / "sigsum-submit"
+        submit.write_text(submit.read_text().replace(str(self.tmp), str(tmp)))
+        return w
+
     def fill(self, n: int) -> None:
         Log.leaves += [os.urandom(128) for _ in range(n)]
 
-    def record(self, n: int = 1) -> None:
+    def refer(self, *more: str) -> None:
+        self.reference.write_text(json.dumps({"origin": ORIGIN, "keys": [self.yubikey.point, *more],
+                                              "tpm": {"first": 3, "index": INDEX.hex(), "key": self.tpm.pem}}))
+
+    def record(self, n: int = 1, *, yubikey: Signer | None = None, tpm: Signer | None = None, flags: int = 1, origin: str = ORIGIN,
+               index: bytes = INDEX, certified: bool = True, count: int | None = None, argv: str = "secret-command") -> None:
+        """What an approved sudo leaves. The rest of the arguments: what an attacker would do otherwise."""
+        for _ in range(n):
+            lines = self.log.read_text().splitlines()
+            value = self.counter if count is None else count
+            request = json.dumps({"argv": ["sudo", argv], "n": value if certified else None, "nonce": os.urandom(32).hex(), "seq": len(lines)},
+                                 separators=(",", ":"))
+            challenge, sealed = (h(f"hardware-sudo {x} v1\n".encode(), request.encode()) for x in ("request", "record"))
+            authdata = h(origin.encode()) + bytes([flags, 0, 0, 0, 7])
+            key = yubikey or self.yubikey
+            touch = {"authdata": base64.b64encode(b"\x58\x25" + authdata).decode(), "key": key.point, "sig": key.sign(authdata + challenge)}
+            attest = (b"\xffTCG\x80\x14" + b"\0\x22" + bytes(34) + b"\0\x20" + sealed + bytes(25) + b"\0\x22" + index + b"\0\0"
+                      + b"\0\x08" + value.to_bytes(8, "big"))
+            cert = {"attest": base64.b64encode(attest).decode(), "sig": (tpm or self.tpm).sign(attest)} if certified else None
+            self.append(json.dumps({"request": json.loads(request), "touch": touch, "tpm": cert}, separators=(",", ":")))
+            if certified and count is None:
+                self.counter += 1
+
+    def append(self, *lines: str) -> None:
         with self.log.open("a") as f:
-            for _ in range(n):
-                f.write(json.dumps({"request": {"seq": len(self.log.read_text().splitlines()), "x": os.urandom(4).hex()}}) + "\n")
-                f.flush()
+            f.writelines(x + "\n" for x in lines)
 
     def enter(self, kind: str, data: bytes) -> int:
         """What the public log does with a signed message; returns the leaf's index."""
@@ -148,18 +206,121 @@ class World:
         return r.stdout.splitlines()
 
 
-def attacks(url: str) -> None:
+def receipts(world: Callable[[], World], says: Callable[..., None]) -> None:
+    """Each record's two signatures, checked by a host that sees no command."""
+    def after(name: str, *words: str, **how: Any) -> None:
+        w = world()
+        w.record(**how)
+        w.state()
+        says(name, w.check(log=False), *words)
+
+    w = world()
+    text = "".join(p.read_text() for p in w.dir.iterdir())
+    check("what is published names no command", "secret-command" not in text and "argv" not in text and "nonce" not in text)
+    files = sorted(w.dir.glob("receipts-*.jsonl"))
+    check("each record has one receipt", [json.loads(x)["seq"] for f in files for x in f.read_text().splitlines()] == list(range(6)), files)
+    after("one more approval: silent")
+    after("a made-up record, signed by another key", "no valid touch", yubikey=w.other)
+    after("made without a touch", "no valid touch", flags=0)
+    after("a touch for another site", "no valid touch", origin="pam://other")
+    after("another TPM", "no valid TPM certificate", tpm=w.other)
+    after("another counter of the TPM", "no valid TPM certificate", index=INDEX[::-1])
+    after("a record was left out", "counter is 10, expected 9", count=10)
+    after("a counter value used twice", "counter is 8, expected 9", count=8)
+
+    w = world()
+    w.record(certified=False)
+    w.state()
+    says("the TPM did not answer: said", w.check(log=False), "uncertified")
+    w.record()
+    w.state()
+    says("... once", w.check(log=False))
+
+    w = world()
+    w.log.write_text("")
+    w.record(9)
+    w.state()
+    got = w.check(log=False)
+    check("a log rebuilt with more records, each with a real touch", any("counter is 15, expected 9" in g for g in got), got)
+
+    w = world()
+    lines = w.log.read_text().splitlines()
+    w.append(lines[1])
+    w.state()
+    got = w.check(log=False)
+    check("a real record used twice", any("twice" in g for g in got), got)
+
+    # Root goes on from the published state as if nothing happened, and hides one approval.
+    w = world()
+    w.record(2)
+    lines = w.log.read_text().splitlines()
+    w.log.write_text("".join(x + "\n" for x in lines[:6] + lines[7:]))
+    w.state()
+    got = w.check(log=False)
+    check("an approval was hidden before it was published", any("counter is 10, expected 9" in g for g in got), got)
+
+    w = world()
+    last = max(w.dir.glob("receipts-*.jsonl"))
+    last.write_text(last.read_text().replace('"seq":5', '"seq":6'))
+    got = w.check(log=False)
+    check("receipts were edited", any("not the receipts" in g for g in got), got)
+    last.unlink()
+    got = w.check(log=False)
+    check("receipts were removed", any("not the receipts" in g for g in got), got)
+
+    w = world()
+    w.append("garbage")
+    w.state()
+    got = w.check(log=False)
+    check("a line that is no record", any("not a receipt" in g for g in got), got)
+
+    # The commands belong to the signatures: only the log can tell.
+    w = world()
+    w.record()
+    line = json.loads(w.log.read_text().splitlines()[-1])
+    w.state()
+    line["request"]["argv"][1] = "harmless"
+    w.log.write_text("".join(x + "\n" for x in [*w.log.read_text().splitlines()[:-1], json.dumps(line, separators=(",", ":"))]))
+    got = w.check()
+    check("the log names another command than the one signed", any("signed for another request" in g for g in got), got)
+
+    # A checker that has states from before there were receipts.
+    w = world()
+    for p in sorted(w.dir.glob("state-*.json"))[:2]:
+        s = json.loads(p.read_text())
+        del s["receipts"]
+        p.write_text(json.dumps(s | {"v": 1}, separators=(",", ":")))
+        w.prove("state", p)
+    for f in sorted(w.dir.glob("receipts-*.jsonl")):
+        f.unlink()
+    max(w.dir.glob("state-*.json")).unlink()
+    max(w.dir.glob("state-*.json.proof")).unlink()
+    w.now -= DAY
+    w.record()
+    w.state()
+    got = [g for g in w.check(log=False) if "state key" not in g]
+    check("the first receipts after states without any start at record 0", got == [] and
+          len(max(w.dir.glob("receipts-*.jsonl")).read_text().splitlines()) == 7, got)
+
+
+def attacks(url: str, part: str) -> None:
+    Log.leaves = []
+    start = World(Path(tempfile.mkdtemp(dir=scratch.name)), url)
+    start.publish_reference()
+    for _ in range(3):
+        start.record(2)
+        start.state()
+    leaves = Log.leaves
+
     def world() -> World:
-        Log.leaves = []
-        w = World(Path(tempfile.mkdtemp(dir=scratch.name)), url)
-        w.publish_reference()
-        for _ in range(3):
-            w.record(2)
-            w.state()
-        return w
+        Log.leaves = list(leaves)
+        return start.copy(Path(tempfile.mkdtemp(dir=scratch.name)))
 
     def says(name: str, got: list[str], *words: str) -> None:
         check(name, len(got) == len(words) and all(x in g for x, g in zip(words, got, strict=True)), got)
+
+    if part == "receipts":
+        return receipts(world, says)
 
     w = world()
     says("all well: silent", w.check())
@@ -182,7 +343,7 @@ def attacks(url: str) -> None:
     says("a foreign reference entry", w.check(), "reference key")
 
     w = world()
-    w.reference.write_text('{"keys":["evil"]}')
+    w.refer("evil")
     w.log.write_text("")
     w.record(9)
     w.state()
@@ -192,16 +353,20 @@ def attacks(url: str) -> None:
     text = w.log.read_text()
     w.log.write_text("")
     w.record(9)
-    says("log rebuilt, reference kept", w.check(), "differs from the log", "differs from the log", "differs from the log")
+    got = w.check()
+    check("log rebuilt, reference kept", sum("differs from the log" in g for g in got) == 3, got)
     w.log.write_text("".join(text.splitlines(keepends=True)[:3]))
-    says("log cut", w.check(), "not in the log", "not in the log")
+    got = w.check()
+    check("log cut", sum("not in the log" in g for g in got) >= 2, got)
     w.state()
-    says("... and seen from another host after the next state", w.check(log=False), "went back")
+    got = w.check(log=False)
+    check("... and seen from another host after the next state", any("went back" in g for g in got), got)
 
     w = world()
-    w.log.write_text(w.log.read_text().replace('"x": "', '"x": "0'))
+    w.log.write_text(w.log.read_text().replace("secret-command", "other-command"))
     w.state()
-    says("same length, other content, from another host", w.check(log=False), "changed")
+    got = w.check(log=False)
+    check("same length, other content, from another host", any("changed" in g for g in got), got)
 
     w = world()
     w.now += 8 * DAY
@@ -211,7 +376,8 @@ def attacks(url: str) -> None:
     w = world()
     last = max(w.dir.glob("state-*.json"))
     last.write_text(last.read_text().replace('"seq":5', '"seq":4'))
-    says("a statement was edited", w.check(), "does not prove")
+    got = w.check()
+    check("a statement was edited", any("does not prove" in g for g in got), got)
     w.state()
     got = w.check(log=False)
     check("... and the next proof shows the entry it had", any("does not prove" in g for g in got) and any("state key" in g for g in got), got)
@@ -223,14 +389,15 @@ def attacks(url: str) -> None:
     check("the reference was removed", w.check() != [])
 
     w = world()
-    w.reference.write_text('{"keys":["one","two"]}')
+    w.refer(w.other.point)
     says("a key was enrolled, not yet published", w.check(), "not published")
     w.publish_reference()
-    w.record()
+    w.record(yubikey=w.other)
     w.state()
     says("... and published: silent", w.check())
     old = w.reference.read_text()
-    w.reference.write_text('{"keys":["new log"]}')
+    w.tpm, w.counter = Signer(w.tmp, "tpm2"), 3
+    w.refer()
     w.log.write_text("")
     w.publish_reference()
     w.state()
@@ -240,7 +407,7 @@ def attacks(url: str) -> None:
     check("back to an older reference", any("older reference" in g for g in w.check(log=False)), w.check(log=False))
 
     w = world()
-    w.reference.write_text('{"keys":["new YubiKey"]}')
+    w.refer(w.other.point)
     w.publish_reference("reference2")
     w.record()
     w.state()
@@ -267,7 +434,8 @@ def attacks(url: str) -> None:
     w.log.write_text(before)
     got = json.loads(path.read_text())
     check("the statement", got["seq"] == 5 and got["record"] == h(before.splitlines()[-1].encode()).hex()
-          and got["reference"] == h(w.reference.read_bytes()).hex() and set(got) == {"v", "time", "seq", "record", "reference"}, got)
+          and got["reference"] == h(w.reference.read_bytes()).hex() and got["v"] == 2 and got["receipts"] is None
+          and set(got) == {"v", "time", "seq", "record", "reference", "receipts"}, got)
 
     # The publishing side when the network fails: the same statement is tried again, no other is lost.
     w = world()
@@ -279,7 +447,13 @@ def attacks(url: str) -> None:
     check("no network: fails, and keeps the statement", r.returncode == 1 and len(pending) == 1, (r, pending))
     w.run(*run, "--now", str(w.now + DAY))
     lines = (w.tmp / "submitted").read_text().splitlines()
-    check("next day: the kept one first, then the new one", len(lines) == 3 and lines[1].split()[-1] == lines[0].split()[-1]
+    check("still no network: the new one waits behind it", len(lines) == 2 and lines[0].split()[-1] == lines[1].split()[-1], lines)
+    submit = w.bin / "sigsum-submit"
+    submit.write_text(submit.read_text().replace("exit 1", 'for f; do :; done; echo > "$f.proof"'))
+    (w.tmp / "submitted").write_text(lines[0] + "\n")
+    r = w.run(*run, "--now", str(w.now + DAY))
+    lines = (w.tmp / "submitted").read_text().splitlines()
+    check("the network is back: the kept one first, then the new one", r.returncode == 0 and len(lines) == 3 and lines[1].split()[-1] == lines[0].split()[-1]
           and lines[2].split()[-1] != lines[1].split()[-1], lines)
     check("the token key and the domain go to the tool", "-a /t -d example.org" in lines[0], lines[0])
 
@@ -318,10 +492,13 @@ if __name__ == "__main__":
     scratch = tempfile.TemporaryDirectory()
     if sys.argv[1:] == ["--network"]:
         network()
-    elif sys.argv[1:]:
+    elif not sys.argv[1:]:
+        parts = [subprocess.Popen([sys.executable, __file__, x]) for x in PARTS]
+        failed = sum([x.wait() != 0 for x in parts])
+    elif sys.argv[1:] not in [[x] for x in PARTS]:
         sys.exit(__doc__)
     else:
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Log)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        attacks(f"http://127.0.0.1:{server.server_port}")
+        attacks(f"http://127.0.0.1:{server.server_port}", sys.argv[1])
     sys.exit(failed > 0)

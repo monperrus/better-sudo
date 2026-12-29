@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily check of another host's sudo approvals
+
+[Timer]
+OnCalendar=*-*-* 14:40
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,59 @@
+#!/usr/bin/python3 -I
+"""One check of what another host published about its sudo approvals. Run by sudo-witness.service, on the host that watches.
+
+Silent if all is well. A problem goes to the journal, and to the operator: a JSON POST to the URL in the file `notify-url` beside
+this program, with the credential `notify-token` as bearer token. Exit 0: the check was made and, if needed, the message was taken.
+The state directory gets `last-good`, the time of the last check that found nothing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+LIB = Path("/usr/local/lib/sudo-witness")
+PUBLISHED = Path("/var/lib/sudo-witness/published")
+
+
+def look(state: Path) -> tuple[int, str]:
+    keys = [x for k in sorted(LIB.glob("reference-*.pub")) for x in ("--reference-key", str(k))]
+    r = subprocess.run([str(LIB / "better-sudo-publish"), "check", "--dir", str(PUBLISHED), "--state-key", str(LIB / "state.pub"), *keys,
+                        "--policy", str(LIB / "sigsum-policy"), "--cache", str(state / "cache.json")],
+                       capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin", "BETTER_SUDO_SIGSUM_BIN": str(LIB)})
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def tell(code: int, said: str) -> None:
+    message = {"id": uuid.uuid4().hex, "project": "hardware-sudo", "key": f"sudo-witness-{code}"}
+    if code == 1:
+        message |= {"priority": "high", "message": f"The published sudo approvals do not check out: {said[:1500]}",
+                    "action": "If an absent laptop does not explain it, treat the laptop as compromised. All of it: journalctl -u sudo-witness"}
+    else:
+        message |= {"priority": "normal", "message": f"The check of the sudo approvals failed: {said[-600:]}",
+                    "action": "If it says so again tomorrow: journalctl -u sudo-witness"}
+    url, token = (LIB / "notify-url").read_text().strip(), Path(os.environ["CREDENTIALS_DIRECTORY"], "notify-token").read_text().strip()
+    request = urllib.request.Request(url, json.dumps(message).encode(), {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30):
+        pass
+
+
+def main() -> int:
+    state = Path(os.environ["STATE_DIRECTORY"])
+    code, said = look(state)
+    if code == 0:
+        (state / "last-good").write_text(f"{int(time.time())}\n")
+        return 0
+    print(said, flush=True)
+    if not (LIB / "notify-url").exists():
+        return 1
+    tell(code, said)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
