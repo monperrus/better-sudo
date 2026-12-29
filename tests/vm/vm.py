@@ -882,8 +882,8 @@ def witness(vm: VM) -> None:
         return vm.alice(f"export HOME=/home/alice; {command}")
 
     vm.put_deploy()
-    vm.root("set -e; test -x /usr/bin/rrsync; usermod -p '*' alice; usermod -p '*' root; echo 'UsePAM no' > /etc/ssh/sshd_config.d/00-test.conf; systemctl reload ssh; "
-            "mkdir -p /root/d; printf '#!/bin/sh\\nexit 0\\n' > /root/d/sigsum-verify; chmod 755 /root/d/sigsum-verify")
+    vm.root("set -e; usermod -p '*' alice; usermod -p '*' root; echo 'UsePAM no' > /etc/ssh/sshd_config.d/00-test.conf; systemctl reload ssh; "
+            "mkdir -p /root/d; printf '#!/bin/sh\\ntest $1 = --help\\n' > /root/d/sigsum-verify; chmod 755 /root/d/sigsum-verify")
     r = alice("set -e; mkdir -p /tmp/out; ssh-keygen -q -t ecdsa -N '' -f ~/.ssh/sender; ssh-keyscan localhost > ~/.ssh/known_hosts 2>/dev/null; "
               "cp ~/.ssh/sender.pub /tmp/")
     check("the sender has a key", r.returncode == 0, r)
@@ -897,21 +897,30 @@ def witness(vm: VM) -> None:
 
     where, to = "/var/lib/sudo-witness/published", "sudo-witness@localhost"
     ssh = "ssh -i ~/.ssh/sender -o BatchMode=yes -o IdentitiesOnly=yes"
-    send = f"rsync -rt -e '{ssh}'"
-    alice("echo one > /tmp/out/a; echo two > /tmp/out/b")
-    r = alice(f"{send} /tmp/out/ {to}:")
-    check("the sender can add files", r.returncode == 0 and vm.root(f"cat {where}/a {where}/b").stdout == b"one\ntwo\n", r)
-    alice("echo changed > /tmp/out/a; rm /tmp/out/b; ln -s /etc/shadow /tmp/out/link")
-    alice(f"{send} -l --ignore-times /tmp/out/ {to}:")
-    alice(f"{send} --inplace --append /tmp/out/ {to}:")
-    alice(f"{send} --delete /tmp/out/ {to}:")
-    alice(f"{send} --remove-source-files {to}: /tmp/got/")
-    check("it cannot replace, extend or delete one", vm.root(f"cat {where}/a {where}/b", check=False).stdout == b"one\ntwo\n",
-          vm.root(f"ls -la {where}; cat {where}/a", check=False))
-    check("nor read them back", alice("ls /tmp/got/ 2>/dev/null").stdout == b"")
-    check("a link does not lead out", b"root:" not in vm.root(f"cat {where}/link 2>/dev/null", check=False).stdout)
-    alice(f"{send} /tmp/out/a {to}:/../../../../tmp/escaped; {send} /tmp/out/a {to}:../escaped; {send} /tmp/out/a {to}:../.ssh/authorized_keys2")
-    check("nor write elsewhere", vm.root("ls /tmp/escaped /var/lib/sudo-witness/escaped /var/lib/sudo-witness/.ssh/authorized_keys2 2>/dev/null", check=False).stdout == b"")
+    vm.put((ROOT / "deploy/send-published.sh").read_bytes(), "/tmp/send")
+    send = f"BETTER_SUDO_PUBLISHED=/tmp/out /tmp/send {ssh[4:]} {to}"
+    first, second, third = "state-000000000001.json", "receipts-000000000001.jsonl", "state-000000000002.json"
+    alice(f"echo one > /tmp/out/{first}; echo two > /tmp/out/{second}")
+    r = alice(send)
+    both = f"cat {where}/{first} {where}/{second}"
+    check("the sender can add files", r.returncode == 0 and vm.root(both).stdout == b"one\ntwo\n", r)
+    r = alice(send)
+    check("nothing new: silent", r.returncode == 0 and r.stdout + r.stderr == b"", r)
+    alice(f"echo three > /tmp/out/{first}.proof")
+    check("a new file goes, alone", alice(send).returncode == 0 and vm.root(f"cat {where}/{first}.proof").stdout == b"three\n")
+    r = alice(f"echo changed > /tmp/out/{first}; tar -c -C /tmp/out {first} | {ssh} {to} add")
+    check("it cannot replace one", r.returncode == 1 and vm.root(both).stdout == b"one\ntwo\n", r)
+    for name, make in [("a link", f"ln -s /etc/shadow {third}; tar -c {third}"), ("a directory", f"mkdir {third}; tar -c {third}"),
+                       ("another name", "echo x > other; tar -c other"), ("a file above", "echo x > other; tar -c -P --transform 's,^other,../.ssh/authorized_keys2,' other"),
+                       ("a file elsewhere", "echo x > other; tar -c -P --transform 's,^other,/tmp/escaped,' other"),
+                       ("half a file", f"head -c 9000 /dev/zero > {third}; tar -c {third} | head -c 5000"), ("rubbish", "head -c 700 /dev/urandom")]:
+        r = alice(f"cd $(mktemp -d); ({make}) | {ssh} {to} add")
+        left = vm.root(f"ls -A {where}; ls -A /var/lib/sudo-witness/.ssh; ls /tmp/escaped", check=False).stdout.split()
+        check(f"nor add {name}", r.returncode == 1 and sorted(left) == sorted(x.encode() for x in (first, f"{first}.proof", second, "authorized_keys")), (r, left))
+    r = alice(f"{ssh} {to} 'list; cat {where}/{first}'")
+    check("nor read one, or add a command", r.returncode == 2 and r.stdout == b"", r)
+    r = alice(f"rsync -r -e '{ssh}' {to}: /tmp/got/; rsync -r -e '{ssh}' /tmp/out/ {to}:")
+    check("nor use rsync", r.returncode != 0 and vm.root(f"ls {where} | wc -l").stdout.strip() == b"3", r)
     for name, command in [("a shell", f"{ssh} {to} id"), ("a terminal", f"echo id | {ssh} -tt {to}"),
                           ("sftp", f"echo ls | sftp -i ~/.ssh/sender -o BatchMode=yes -b - {to}")]:
         r = alice(command)
@@ -948,9 +957,9 @@ http.server.HTTPServer(("127.0.0.1", 8098), H).serve_forever()
     vm.root("echo http://127.0.0.1:1/ > /usr/local/lib/sudo-witness/notify-url")
     check("no way to tell: the unit fails", vm.root("systemctl start sudo-witness.service", check=False).returncode != 0)
     vm.root("/root/b/deploy/uninstall-witness.sh")
-    r = alice(f"{send} /tmp/out/a {to}:late")
+    r = alice(send)
     check("uninstall: no entry, no timer, the files stay", r.returncode != 0 and vm.root(f"ls {where}; systemctl list-timers --all | grep -c witness", check=False).stdout.split()[-1] == b"0"
-          and b"a" in vm.root(f"ls {where}").stdout.split(), r)
+          and first.encode() in vm.root(f"ls {where}").stdout.split(), r)
 
 
 def review(vm: VM) -> None:

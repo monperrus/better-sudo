@@ -93,7 +93,7 @@ def state(args: argparse.Namespace) -> int:
     now = sha256(Path(args.reference).read_bytes()).hex()
     # Go on after the last statement about this same log; the first one with receipts has them all.
     last = max(where.glob("state-*.json"), default=None)
-    old = json.loads(last.read_bytes()) if last else {}
+    old = json.loads(last.read_bytes()) if last and is_statement(last.read_bytes()) else {}
     done = -1 if old.get("v") != 2 or old["reference"] != now or old["seq"] is None else old["seq"]
     new = "".join(json.dumps(receipt(i, known[i]), separators=(",", ":")) + "\n" for i in range(done + 1, len(known))).encode()
     name = f"state-{args.now:012d}.json"
@@ -186,6 +186,16 @@ class Entry:
         self.checksum = sha256(sha256(self.data)).hex()
 
 
+def is_statement(data: bytes) -> bool:
+    """The state key can sign anything. What is no statement must not stop the check of the others."""
+    try:
+        s = json.loads(data)
+        return (s["v"] in (1, 2) and (s["seq"] is None or type(s["seq"]) is int and s["seq"] >= 0) and isinstance(s["reference"], str)
+                and isinstance(s["record"], str | None) and isinstance(s["receipts"] if s["v"] == 2 else None, str | None))
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def entries(where: Path, kind: str, keys: list[str], policy: str, problems: list[str]) -> list[Entry]:
     good = []
     for proof in sorted(where.glob(f"{kind}-*.json.proof")):
@@ -195,7 +205,11 @@ def entries(where: Path, kind: str, keys: list[str], policy: str, problems: list
             continue
         if any(subprocess.run([f"{BIN}/sigsum-verify", "-k", key, "-p", policy, str(proof)], input=path.read_bytes(),
                               capture_output=True, check=False).returncode == 0 for key in keys):
-            good.append(Entry(path, proof.read_text()))
+            e = Entry(path, proof.read_text())
+            if kind == "state" and not is_statement(e.data):
+                problems.append(f"{path.name}: signed with the state key, but not a statement")
+            else:
+                good.append(e)
         else:
             problems.append(f"{proof.name}: does not prove {path.name}")
     return sorted(good, key=lambda e: e.index)

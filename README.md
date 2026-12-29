@@ -230,10 +230,11 @@ other hosts. So on the host that checks, the check belongs to root, and the lapt
 
 ```bash
 sudo ./deploy/install-witness.sh DIR https://example.org/messages   # on that host; DIR: the public keys and sigsum-verify, see its header
-rsync -rt --ignore-existing -e 'ssh -i SENDER_KEY' /var/lib/better-sudo-published/ sudo-witness@HOST:   # on the laptop, hourly
+./deploy/send-published.sh -i SENDER_KEY sudo-witness@HOST          # on the laptop, hourly; not as root
 ```
 
-- The account `sudo-witness` has one key, which can add a file and do nothing else: not read, replace or delete one, no shell, no forwarding.
+- The account `sudo-witness` has one key, which can add a published file and list their names, nothing else: not read, replace or delete one, no shell,
+  no forwarding.
 - The check runs daily as another account, `sudo-witness-check`. Its program and the pinned keys are root's.
 - If something is wrong, it sends a JSON message to the URL, with a token of its own that is made there and kept encrypted.
 - Every user of that host can read the results: `journalctl -u sudo-witness`, and the time of the last good check in

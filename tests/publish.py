@@ -274,6 +274,20 @@ def receipts(world: Callable[[], World], says: Callable[..., None]) -> None:
     got = w.check(log=False)
     check("a line that is no record", any("not a receipt" in g for g in got), got)
 
+    # Signed with the state key, but no statement: it must not stop the check, which would hide the rest.
+    for text in ("", "[]", "null", "{}", '{"v":2}', '{"v":3,"seq":5,"record":"","reference":"","receipts":null}', '{"v":2,"seq":"x","record":"","reference":"","receipts":null}',
+                 '{"v":2,"seq":-7,"record":"","reference":"","receipts":null}', '{"v":2,"seq":5,"record":"","reference":"","receipts":7}', "\xff"):
+        w = world()
+        path = w.dir / f"state-{w.now:012d}.json"
+        path.write_bytes(text.encode("latin-1"))
+        w.prove("state", path)
+        w.now += DAY
+        w.record(yubikey=w.other)
+        w.state()
+        got = w.check(log=False)
+        check(f"a signed file that is no statement, {text!r}: said, and the rest is checked", any("not a statement" in g for g in got)
+              and any("no valid touch" in g for g in got), got)
+
     # The commands belong to the signatures: only the log can tell.
     w = world()
     w.record()

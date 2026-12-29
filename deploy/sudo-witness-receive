@@ -1,0 +1,61 @@
+#!/usr/bin/python3 -I
+"""All that the sender's ssh key can do on the host that checks: the forced command of the account sudo-witness.
+
+  ssh ... list                   the names of the files that are here
+  tar -c FILE... | ssh ... add   adds files. One that is here already stays as it is.
+Only names that better-sudo-publish gives to its files, only plain files, each whole or not at all.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import tarfile
+from pathlib import Path
+
+NAME = re.compile(r"(state-\d{12}|reference-[0-9a-f]{16})\.json(\.proof)?|receipts-\d{12}\.jsonl")
+LARGEST = 64 << 20
+
+
+def add(where: Path) -> int:
+    bad = 0
+    part = where / f".{os.getpid()}.part"
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
+        for member in tar:
+            data = tar.extractfile(member) if member.isreg() and NAME.fullmatch(member.name) and member.size <= LARGEST else None
+            if data is None:
+                print(f"refused: {member.name[:80]!r}", file=sys.stderr)
+                bad = 1
+                continue
+            try:
+                with part.open("wb") as f:
+                    f.write(data.read())
+                    f.flush()
+                    os.fsync(f.fileno())
+                part.chmod(0o644)
+                os.link(part, where / member.name)  # unlike a rename, it never replaces
+            except FileExistsError:
+                print(f"kept as it was: {member.name}", file=sys.stderr)
+                bad = 1
+            finally:
+                part.unlink(missing_ok=True)
+    return bad
+
+
+def main() -> int:
+    where, command = Path(sys.argv[1]), os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if command == "list":
+        print("".join(f"{x}\n" for x in sorted(os.listdir(where)) if NAME.fullmatch(x)), end="")
+        return 0
+    if command == "add":
+        try:
+            return add(where)
+        except (tarfile.TarError, OSError, EOFError) as e:
+            print(f"sudo-witness-receive: {type(e).__name__}: {e}", file=sys.stderr)
+            return 1
+    print("only: list, add", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

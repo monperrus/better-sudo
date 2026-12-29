@@ -13,7 +13,7 @@ for f in "$from"/sender.pub "$from"/state.pub "$from"/reference-*.pub; do
     if [ "$(grep -c . "$f")" != 1 ] || ! ssh-keygen -lf "$f" > /dev/null; then echo "$f: not one public key, nothing installed" >&2; exit 1; fi
 done
 "$from/sigsum-verify" --help > /dev/null 2>&1 || { echo "$from/sigsum-verify: does not run, nothing installed" >&2; exit 1; }
-for f in /usr/bin/rrsync /usr/bin/openssl /usr/bin/python3; do [ -x "$f" ] || { echo "$f: missing, nothing installed" >&2; exit 1; }; done
+for f in /usr/bin/openssl /usr/bin/python3; do [ -x "$f" ] || { echo "$f: missing, nothing installed" >&2; exit 1; }; done
 [[ "$url" =~ ^(https://[^[:space:]]+)?$ ]] || { echo "NOTIFY_URL: https only, nothing installed" >&2; exit 1; }
 
 getent passwd "$user" > /dev/null || useradd --system --home-dir "$home" --no-create-home --shell /bin/sh "$user"
@@ -23,11 +23,11 @@ usermod -p '*' "$user" # no password; "!" would also refuse its key where sshd h
 install -d -m 755 "$lib" "$home" "$home/.ssh"
 install -d -m 755 -o "$user" -g "$user" "$home/published"
 read -r kind blob _ < "$from/sender.pub"
-echo "restrict,command=\"/usr/bin/rrsync -wo -no-overwrite -no-del -munge $home/published\" $kind $blob sender" > "$home/.ssh/authorized_keys.new"
+echo "restrict,command=\"$lib/sudo-witness-receive $home/published\" $kind $blob sender" > "$home/.ssh/authorized_keys.new"
 mv "$home/.ssh/authorized_keys.new" "$home/.ssh/authorized_keys"
 rm -f "$lib"/reference-*.pub
 install -m 644 sigsum-policy "$from/state.pub" "$from"/reference-*.pub "$lib"
-install -m 755 better-sudo-publish sudo-witness "$from/sigsum-verify" "$lib"
+install -m 755 better-sudo-publish sudo-witness sudo-witness-receive "$from/sigsum-verify" "$lib"
 install -m 644 sudo-witness.service sudo-witness.timer /etc/systemd/system
 if [ -n "$url" ]; then
     # Encrypted for this machine: its TPM if it has one, and a key that only root reads.
