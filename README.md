@@ -1,15 +1,24 @@
 # hardware-sudo
 
-Root takes a finger on a physical key, after the exact command was shown on a display that only root controls. Malware or
-an AI agent running as you can call `sudo`; it cannot press the YubiKey, and it cannot change what the screen says you
-are approving. For Ubuntu 26.04 with sudo-rs, a Wayland session and `pam_u2f`.
+Root takes a finger on a physical key, after the exact command was shown on a display that only root controls. Each approval
+leaves evidence that is hard to forge and hard to remove. Malware or an AI agent running as you can call `sudo`; it cannot press
+the YubiKey, and it cannot change what the screen says you are approving.
 
-## What the hardware guarantees
+- **Before**: the graphics card shows the command, and nothing but the command.
+- **At the touch**: the YubiKey signs that exact command.
+- **After**: the TPM counts the approval, so that a missing record shows.
+- **For good**: hashes of the log go into [Sigsum](#published-evidence), a public log that independent witnesses watch. Not even root
+  on this machine can take them back.
 
-| Hardware | Guarantee | Enforced by |
+For Ubuntu 26.04 with sudo-rs, a Wayland session and `pam_u2f`.
+
+## What guarantees what
+
+| Part | Guarantee | Enforced by |
 |---|---|---|
 | **YubiKey** | No touch, no root. Software cannot press the button, and there is no password to steal, guess or replay: each approval is a signature of this very command, with a secret that stays bound to the key. | the key itself, checked as root |
 | **TPM** | No approval disappears from the [log](#the-log) unseen: each one is counted, and the counter never goes back. | the TPM, with a key and a counter that only root can use |
+| **Sigsum** (optional) | A log rewritten by root contradicts what was published before. | a public append-only log, and 2 of 3 witnesses run by other organizations |
 | **Display** | While you decide, every display connected to the graphics card shows the request and nothing else. No process of the user can draw on it, read it or replace it. | the kernel: one owner of the display hardware at a time (DRM master), and it is root's helper |
 | **Console** | No process of the user can switch the screen away. | the kernel: console switching is locked |
 
@@ -39,7 +48,6 @@ graphics card, reads the screen and switches it away: all of that works against 
 
 - Every argument, the directory, the target user, and rule-based warnings. Hidden and non-ASCII characters are spelled
   out, and a long command asks for the touch only after its last page.
-- An LLM review, when it is ready (about 2 s), with the model and the URL that gave it. It is advice: it never approves, refuses or delays.
 - The screen appears for every sudo that needs a touch: with or without a terminal, and for `sudo -n`, which would
   otherwise be refused unseen. So a probe such as `sudo -n true` takes the display too.
 
@@ -67,10 +75,8 @@ administrator dialogs (network, printers, packages) then take a touch instead of
 the trusted screen. Some of those can still lead to root, such as installing a local package file or changing a user's
 groups: touch only for a dialog you caused yourself.
 
-**LLM review** is optional: `install.sh DIR` takes a directory with `../packages/smorgasbot`, a Python package that is
-not published. It makes a root-owned copy of the two modules it needs, with the server fixed to
-`api.anthropic.com`, and runs it as a throwaway user. The command goes to that server, with known secret formats removed
-as far as possible.
+An optional comment by a language model can appear beside the command (`install.sh DIR`, see its header). It has no say in the
+approval, and is off by default: it sends the command to `api.anthropic.com`.
 
 ## How it works
 
