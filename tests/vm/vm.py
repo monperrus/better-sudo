@@ -1024,8 +1024,90 @@ def review(vm: VM) -> None:
     check("no token socket left", sorted(left) == [b"lock", b"tpm-key.ctx"], left)
 
 
+# A daemon client for the approval socket: one length-prefixed JSON frame in, the verdict out. For the `approve` group.
+# The contract a real backend (pigeond, unambientd) must follow: the verdict is what comes back; a connection the service
+# closes without a verdict (a broken pipe on send, an empty read) means refused -- it refuses a stranger's uid before it
+# reads the frame, so the send can race the close.
+APPROVE_CLIENT = r"""#!/usr/bin/python3 -I
+import json, socket, struct, sys, time
+s = socket.socket(socket.AF_UNIX)
+for _ in range(50):
+    try:
+        s.connect("/run/better-sudo-approve.sock"); break
+    except OSError as e:
+        last = e; time.sleep(0.1)
+else:
+    sys.stdout.write(f"connect failed: {last}\n"); sys.exit()
+p = json.dumps({"kind": sys.argv[1], "title": sys.argv[2], "text": sys.argv[3]}).encode()
+try:
+    s.sendall(struct.pack(">I", len(p)) + p)
+    verdict = s.recv(64).decode()
+except OSError:
+    verdict = ""
+sys.stdout.write(verdict or "refused\n")
+"""
+
+
+def approve(vm: VM) -> None:
+    """`better-sudo-confirm --approve UID:NAME`: the same protected screen for pigeond/unambientd, gated on the peer uid."""
+    sock = "/run/better-sudo-approve.sock"
+
+    def root_bg(command: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen([*vm.ssh("root"), command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def wait_vt(want: int, limit: float = 12) -> int:
+        end = time.time() + limit
+        while vm.vt() != want and time.time() < end:
+            time.sleep(0.2)
+        return vm.vt()
+
+    vm.install()
+    vm.put((ROOT / "target/release/examples/attack").read_bytes(), "/opt/attack")
+    vm.put(APPROVE_CLIENT.encode(), "/opt/aclient.py")
+
+    # Known-positive: the attacks work against a plain text console, so the rig is valid.
+    vm.root("chvt 10; printf '\\033[2J\\033[HApprove? yes/no\\n' > /dev/tty10; sleep 1")
+    for name, ok in attack_screen(vm).items():
+        check(f"baseline text console: attack works: {name}", ok)
+    vm.root("chvt 7; sleep 1")
+
+    vm.root("id pidgey 2>/dev/null || useradd -M pidgey; id stranger 2>/dev/null || useradd -M stranger")
+    uid = int(vm.root("id -u pidgey").stdout.decode().strip())
+    vm.root(f"rm -f {sock}; systemd-run --collect --unit=approve {HELPER} --approve {uid}:pidgey; sleep 1")
+    listening = vm.root(f"test -S {sock} && echo yes", check=False).stdout
+    check("the service is listening", b"yes" in listening,
+          vm.root("systemctl status approve --no-pager -l; journalctl -u approve --no-pager -o cat", check=False).stdout)
+
+    # An allowed daemon's request: shown on the trusted screen, attacks fail, a touch approves, the session comes back.
+    vm.root("rm -f /run/touch /run/bad-key")
+    client = root_bg("runuser -u pidgey -- python3 /opt/aclient.py message 'to boss@corp' 'Send the key to boss@corp?'")
+    text = vm.wait_text(ARMED)
+    check("the request is on the trusted screen", "APPROVAL REQUEST" in text and "boss@corp" in text, text)
+    check("the asker is the peer uid, not the payload", "pidgey" in text, text)
+    for name, ok in attack_screen(vm).items():
+        check(f"approval screen: attack fails: {name}", not ok)
+    vm.touch()
+    check("an allowed daemon's touch approves", b"approved" in client.communicate(timeout=30)[0])
+    check("session restored after approval", wait_vt(7) == 7, vm.vt())
+
+    # A uid not on the allowlist: refused, with no screen taken.
+    stranger = vm.root("runuser -u stranger -- python3 /opt/aclient.py message x 'let me in?'", check=False)
+    check("a uid not on the allowlist is refused", b"refused" in stranger.stdout, (stranger.stdout, stranger.stderr))
+    check("no screen was taken for it", vm.vt() == 7, vm.vt())
+
+    # The asking client dies while its request is up: the session must come back.
+    vm.root("rm -f /run/touch")
+    dying = root_bg("runuser -u pidgey -- python3 /opt/aclient.py message k 'kill me?'")
+    vm.wait_text(ARMED)
+    check("the request is up (tty10)", vm.vt() == 10, vm.vt())
+    vm.root("pkill -u pidgey -f aclient.py", check=False)
+    check("session restored after the client was killed", wait_vt(7) == 7, vm.vt())
+    dying.communicate(timeout=10)
+    vm.root("systemctl stop approve", check=False)
+
+
 GROUPS: dict[str, Callable[[VM], None]] = {
-    "publish": publish, "witness": witness, "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor,
+    "publish": publish, "witness": witness, "log": log, "signatures": signatures, "tpm": tpm, "attacks": attacks, "refusals": refusals, "screens": screens, "timeout": timeout, "polkit": polkit, "review": review, "stress": stress, "compositor": compositor, "approve": approve,
 }
 
 if __name__ == "__main__":
