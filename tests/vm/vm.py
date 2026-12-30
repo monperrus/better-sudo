@@ -1090,6 +1090,23 @@ def approve(vm: VM) -> None:
     check("an allowed daemon's touch approves", b"approved" in client.communicate(timeout=30)[0])
     check("session restored after approval", wait_vt(7) == 7, vm.vt())
 
+    # The service lives on, but not its hold on the screen: sudo gets its turn.
+    def sudo_gets_the_screen() -> bool:
+        vm.root("rm -f /run/touch /run/bad-key")
+        sudo = begin(vm, "sudo id")
+        vm.touch()
+        try:
+            return b"uid=0" in sudo.communicate(timeout=20)[0]
+        except subprocess.TimeoutExpired:
+            sudo.kill()
+            return False
+
+    try:
+        works = sudo_gets_the_screen()
+    except AssertionError:  # its screen never came up
+        works = False
+    check("sudo works after the service was used", works)
+
     # A uid not on the allowlist: refused, with no screen taken.
     stranger = vm.root("runuser -u stranger -- python3 /opt/aclient.py message x 'let me in?'", check=False)
     check("a uid not on the allowlist is refused", b"refused" in stranger.stdout, (stranger.stdout, stranger.stderr))

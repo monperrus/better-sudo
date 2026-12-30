@@ -413,6 +413,8 @@ fn guarded(lock_file: &File, tag: &str, body: impl FnOnce(RawFd, &mut File) -> i
                 log(if vt::active().is_ok_and(|now| now == vt) { "session back" } else { "session NOT back" });
             }
             drop(alive_write);
+            // The service keeps the file open for its next request: without this, no sudo gets the screen until it stops.
+            let _ = lock_file.unlock();
             // 0 approved, 3 timed out, anything else (a refusal, a crash, a kill) refuses.
             let code = if done == worker && libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 1 };
             if libc::WIFSIGNALED(status) {
