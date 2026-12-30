@@ -177,9 +177,17 @@ impl Panel for ApprovalPanel {
     }
 }
 
-/// Shows the panel on a screen of its own and waits for the key. `Ok(true)` if the key was touched while this screen,
-/// and no other, was up. `reviewer`: the LLM review child, or `None` when there is none (socket approvals never review).
-/// `gone`: readable descriptors that mean the asker left. `tag`: names the request in the log.
+/// How a request ended on the screen. A refusal (an Esc, no valid touch, a lost screen, the asker gone, any io error) is
+/// an `Err`, which the caller logs with its reason. A timeout is its own answer: it decides nothing, so a client that can
+/// wait (pigeond) may ask again later, rather than take it for a refusal.
+enum Verdict {
+    Approved,
+    TimedOut,
+}
+
+/// Shows the panel on a screen of its own and waits for the key. `reviewer`: the LLM review child, or `None` when there
+/// is none (socket approvals never review). `gone`: readable descriptors that mean the asker left. `tag`: names the
+/// request in the log.
 #[allow(clippy::too_many_arguments)]
 fn present(
     panel: &dyn Panel,
@@ -190,7 +198,7 @@ fn present(
     start: Instant,
     waited: u128,
     tag: &str,
-) -> io::Result<bool> {
+) -> io::Result<Verdict> {
     let (to_sign, certificate) = proofs;
     let mut review = if reviewer.is_some() { Review::Pending } else { Review::None };
     let review_end = Instant::now() + REVIEW_TIMEOUT;
@@ -242,7 +250,7 @@ fn present(
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(io::Error::other("timeout"));
+            return Ok(Verdict::TimedOut);
         }
         if reviewer.is_some() && now >= review_end {
             (reviewer, review, redraw) = (None, Review::None, true);
@@ -294,7 +302,7 @@ fn present(
                     Ok(()) => log(&format!("record {n} signed and counted ({tag})")),
                     Err(e) => log(&format!("record {n} is {e} ({tag})")),
                 }
-                return Ok(true);
+                return Ok(Verdict::Approved);
             }
             screen.draw(&panel.screen(&review, "REFUSED: no valid touch. Is the key plugged in?", page, cols, rows))?;
             std::thread::sleep(Duration::from_millis(1500));
@@ -311,7 +319,7 @@ fn present(
 }
 
 /// `Ok(true)` if a sudo request (read from its `/proc` entry) was approved by a touch of this screen.
-fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) -> io::Result<bool> {
+fn confirm(sudo_pid: i32, guard: RawFd, lock_file: &File, tell_vt: &mut File) -> io::Result<Verdict> {
     let start = Instant::now();
     let sudo = pidfd(sudo_pid)?;
     let caller = caller::Caller::read(sudo_pid)?;
@@ -358,7 +366,7 @@ fn pipe() -> io::Result<(File, File)> {
 
 /// Runs `body` in a child that takes the screen, with a guard that gives the session back if the child crashes: whichever
 /// of the two survives restores the console. Returns whether the request was approved. `tag` names it in the log.
-fn guarded(lock_file: &File, tag: &str, body: impl FnOnce(RawFd, &mut File) -> io::Result<bool>) -> io::Result<bool> {
+fn guarded(lock_file: &File, tag: &str, body: impl FnOnce(RawFd, &mut File) -> io::Result<Verdict>) -> io::Result<i32> {
     let (mut vt_read, mut vt_write) = pipe()?;
     let (alive_read, alive_write) = pipe()?;
     // SAFETY: no threads yet in this process; the child starts them only after the fork.
@@ -375,11 +383,14 @@ fn guarded(lock_file: &File, tag: &str, body: impl FnOnce(RawFd, &mut File) -> i
                 }
             }
             match result {
-                Ok(true) => {
+                Ok(Verdict::Approved) => {
                     log(&format!("approved ({tag})"));
                     exit(0)
                 }
-                Ok(false) => log(&format!("refused ({tag})")),
+                Ok(Verdict::TimedOut) => {
+                    log(&format!("timed out, nothing decided ({tag})"));
+                    exit(3)
+                }
                 Err(e) => log(&format!("refused: {e} ({tag})")),
             }
             exit(1)
@@ -402,11 +413,12 @@ fn guarded(lock_file: &File, tag: &str, body: impl FnOnce(RawFd, &mut File) -> i
                 log(if vt::active().is_ok_and(|now| now == vt) { "session back" } else { "session NOT back" });
             }
             drop(alive_write);
-            let ok = done == worker && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            // 0 approved, 3 timed out, anything else (a refusal, a crash, a kill) refuses.
+            let code = if done == worker && libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 1 };
             if libc::WIFSIGNALED(status) {
                 log(&format!("refused: the screen process was killed ({tag})"));
             }
-            Ok(ok)
+            Ok(code)
         }
     }
 }
@@ -462,7 +474,7 @@ fn handle_approval(lock_file: &File, allow: &[(u32, String)], mut conn: UnixStre
     log(&format!("approve: {name} (uid {uid}) asks: kind={:?}, title={:?}, {} bytes of text", approval.kind, approval.title, approval.text.len()));
     let tag = format!("approve from {name}");
     let fd = conn.as_raw_fd();
-    let approved = guarded(lock_file, &tag, |guard, vt| {
+    let code = guarded(lock_file, &tag, |guard, vt| {
         let start = Instant::now();
         lock(lock_file, &[fd], guard)?;
         let waited = start.elapsed().as_millis();
@@ -470,8 +482,13 @@ fn handle_approval(lock_file: &File, allow: &[(u32, String)], mut conn: UnixStre
         let panel = ApprovalPanel { asker: name.clone(), approval: approval.clone() };
         present(&panel, None, proofs, &[fd, guard], vt, start, waited, &tag)
     })
-    .unwrap_or(false);
-    let _ = conn.write_all(if approved { b"approved\n" } else { b"refused\n" });
+    .unwrap_or(1);
+    // Three answers: approved, nothing decided (timed out, ask again later), or refused.
+    let _ = conn.write_all(match code {
+        0 => b"approved\n".as_slice(),
+        3 => b"timeout\n".as_slice(),
+        _ => b"refused\n".as_slice(),
+    });
 }
 
 /// The approval service: binds the socket and shows one request at a time. Never returns but on a fatal error.
@@ -564,7 +581,7 @@ fn main() {
     }
     let tag = format!("request {sudo_pid}");
     match guarded(&lock_file, &tag, |guard, vt| confirm(sudo_pid, guard, &lock_file, vt)) {
-        Ok(ok) => exit(i32::from(!ok)),
+        Ok(code) => exit(code),
         Err(_) => exit(2),
     }
 }
