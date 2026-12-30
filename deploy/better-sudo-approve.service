@@ -1,0 +1,20 @@
+# The approval screen offered to other daemons over a unix socket, reusing the trusted-sudo display
+# (DRM master, locked VT switching, YubiKey touch, signed log). Install into /etc/systemd/system/ and
+# `systemctl enable --now better-sudo-approve.service`.
+#
+# SITE-SPECIFIC: edit the `--approve UID:NAME ...` list to the daemons allowed to ask, each as the
+# socket peer uid it connects with and the name the screen shows for it. A client is accepted only if
+# its SO_PEERCRED uid is listed (the socket's 0666 mode is not the gate). One request at a time.
+# Example (beethoven): `--approve 971:pigeon-console` for pigeond's approval console; add
+# `973:unambient` once unambientd is moved off its own tty.
+[Unit]
+Description=hardware-sudo approval screen for daemons
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/local/libexec/better-sudo-confirm --approve 971:pigeon-console
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
