@@ -1,0 +1,14 @@
+# What an agent session started in this repository may use, beyond what nono gives to all (agent-fleet README.md,
+# "Sessions confined by nono"). Sessions can write this file: a change counts once the operator approved it, in a
+# terminal outside the session: nono-agent.py --approve ~/workspace/prototypes/hardware-sudo
+
+[project]
+name = "hardware-sudo"
+revision = "1.0"
+
+[profiles.default]
+
+[agent.directories]
+# The system journal, to answer "who asked for sudo?": journalctl -t better-sudo-confirm -t sudo
+# All of the journal comes with it, the arguments of refused commands included (README.md).
+read = ["/var/log/journal"]
